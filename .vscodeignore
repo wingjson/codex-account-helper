@@ -1,0 +1,8 @@
+**/*
+!package.json
+!README.md
+!README.en.md
+!LICENSE.txt
+!THIRD_PARTY_LICENSES.txt
+!out/**
+!media/**

@@ -1,0 +1,139 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { spawn } from 'node:child_process';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { editableConfigSchema, emptySettings, type WorkerEvent, type WorkerRequest } from '../src/agents/contracts';
+import { discoverPaths } from '../src/agents/paths';
+import { teamMarkup } from '../src/agents/panel';
+import type { Launcher } from '../src/agents/adapters/process';
+import { workerRequest } from './agentFixtures';
+import { startAgentHost } from '../src/agents/host';
+import { AgentClient } from '../src/agents/client';
+
+vi.mock('node:os', async original => {
+  const actual = await original<typeof import('node:os')>();
+  return { ...actual, homedir: () => process.env['ANTIGRAVITY_TEST_HOME'] ?? actual.homedir() };
+});
+
+const roots: string[] = [];
+afterEach(async () => { vi.unstubAllEnvs(); for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
+
+async function request(prompt = 'HELLO', role: 'executor' | 'reviewer' = 'executor'): Promise<WorkerRequest> {
+  const root = await mkdtemp(join(tmpdir(), 'helper-antigravity-')); roots.push(root);
+  const value = workerRequest(root, 'grok', role, prompt); value.run.binding.tool = 'antigravity'; return value;
+}
+const launcher: Launcher = (_command, args, options) => spawn(process.execPath, [resolve('test/fixtures/agents/antigravity.cjs'), ...args], { ...options, stdio: 'pipe' });
+async function adapter(milliseconds = 15000) {
+  const { AntigravityAdapter } = await import('../src/agents/adapters/antigravity');
+  return new AntigravityAdapter(launcher, milliseconds);
+}
+
+describe('Antigravity integration', () => {
+  it('saves the new tool without invalidating existing three-tool configurations', () => {
+    const old = { ...emptySettings(), tools: { codex: 'C:/codex.exe', claude: null, grok: 'C:/grok.exe' } };
+    expect(editableConfigSchema.parse(old).tools).toMatchObject({ ...old.tools, antigravity: null });
+    expect(editableConfigSchema.parse({ ...old, executor: { tool: 'antigravity', model: 'gemini-test', effort: 'high', instructions: '' } }).executor?.tool).toBe('antigravity');
+  });
+  it('offers Antigravity for every role and its native path', () => {
+    expect(teamMarkup().match(/<option value="antigravity">/g)).toHaveLength(3);
+    expect(teamMarkup()).toContain('id="team-path-antigravity"');
+  });
+  it('finds the native binary at the same location used by the installed plugin', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'helper-agy-path-')); roots.push(home);
+    vi.stubEnv('ANTIGRAVITY_TEST_HOME', home); vi.stubEnv('PATH', '');
+    const command = join(home, '.gemini', 'bin', process.platform === 'win32' ? 'agy.exe' : 'agy');
+    await mkdir(dirname(command), { recursive: true }); await writeFile(command, 'native fixture');
+    const paths = await discoverPaths();
+    expect(paths.antigravity).toBe(command);
+  });
+  it('probes model-specific thinking levels without prompting or authenticating another method', async () => {
+    const value = await request();
+    const capabilities = await (await adapter()).probe(value.profile);
+    expect(capabilities).toMatchObject({ tool: 'antigravity', reviewSupported: true, models: [{ id: 'gemini-a', efforts: ['low', 'high'] }, { id: 'gemini-b', efforts: ['high', 'xhigh'] }] });
+  });
+  it('uses the plugin login directory, selects fresh thinking options and resumes only the specified session', async () => {
+    const value = await request(); value.resumeSession = 'specific-session'; value.run.binding.model = 'gemini-b'; value.run.binding.effort = 'xhigh';
+    const events: WorkerEvent[] = []; const handle = await (await adapter()).start(value, event => events.push(event));
+    expect(await handle.done).toMatchObject({ state: 'succeeded', text: 'ANTIGRAVITY_OK' });
+    const report = JSON.parse(await readFile(join(value.task.project.root, 'acp-report.json'), 'utf8'));
+    expect(report.args).toEqual(['acp', '--app-data-dir', 'antigravity']);
+    expect(report.loaded).toBe('specific-session'); expect(report.config).toMatchObject({ model: 'gemini-b', thought_level: 'xhigh', mode: 'default' });
+    expect(events).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'session', text: 'specific-session' }), expect.objectContaining({ kind: 'model', text: 'gemini-b' })]));
+  });
+  it.each(['reviewer', 'planReviewer'] as const)('sets plan mode and refuses writes for %s', async role => {
+    const value = await request('WRITE_PROBE'); value.run.role = role;
+    const handle = await (await adapter()).start(value, () => undefined);
+    expect((await handle.done).state).toBe('needs_input');
+    await expect(readFile(join(value.task.project.root, 'written.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(JSON.parse(await readFile(join(value.task.project.root, 'acp-report.json'), 'utf8')).config.mode).toBe('plan');
+  });
+  it('uses native headless permission rules for review and resumes only the explicit conversation', async () => {
+    const value = await request('HELLO', 'reviewer'); value.resumeSession = 'specific-review';
+    const handle = await (await adapter()).start(value, () => undefined);
+    expect(await handle.done).toMatchObject({ state: 'succeeded', text: '{"findings":[]}' });
+    const report = JSON.parse(await readFile(join(value.task.project.root, 'acp-report.json'), 'utf8'));
+    expect(report.args).not.toContain('acp'); expect(report.args).not.toContain('--continue'); expect(report.args).not.toContain('--dangerously-skip-permissions');
+    expect(report.args).toEqual(expect.arrayContaining(['--input-format', 'stream-json', '--conversation', 'specific-review', '--mode', 'plan']));
+    const settings = JSON.parse(report.args[report.args.indexOf('--settings') + 1]);
+    expect(settings.permissions.ask).toEqual(expect.arrayContaining(['write_file(*)', 'command(*)', 'mcp(*)']));
+    expect(settings.permissions.deny).toBeUndefined();
+  });
+  it('allows the configured executor to edit within its project', async () => {
+    const value = await request('WRITE_PROBE'); const handle = await (await adapter()).start(value, () => undefined);
+    expect((await handle.done).state).toBe('succeeded'); expect(await readFile(join(value.task.project.root, 'written.txt'), 'utf8')).toBe('written');
+  });
+  it('allows native executor validation commands which do not carry locations', async () => {
+    const value = await request('EXECUTE_PROBE'); const handle = await (await adapter()).start(value, () => undefined);
+    expect((await handle.done).state).toBe('succeeded');
+  });
+  it.each(['reviewer', 'planReviewer'] as const)('denies location-less commands for %s', async role => {
+    const value = await request('EXECUTE_PROBE'); value.run.role = role;
+    const handle = await (await adapter()).start(value, () => undefined);
+    expect((await handle.done).state).toBe('needs_input');
+  });
+  it.each(['WRITE_OUTSIDE', 'WRITE_NO_LOCATIONS'] as const)('refuses executor edits without an in-project target: %s', async prompt => {
+    const value = await request(prompt); const handle = await (await adapter()).start(value, () => undefined);
+    expect((await handle.done).state).toBe('needs_input');
+  });
+  it('refuses unsupported effort after switching model instead of silently lowering it', async () => {
+    const value = await request(); value.run.binding.model = 'gemini-b'; value.run.binding.effort = 'low';
+    await expect((await adapter()).start(value, () => undefined)).rejects.toThrow(/等级|effort|支持/);
+  });
+  it.each([['executor', 'FAIL_AUTH'], ['executor', 'CLOSE_EARLY'], ['reviewer', 'FAIL_AUTH'], ['reviewer', 'CLOSE_EARLY']] as const)('reports %s %s without treating it as successful completion', async (role, prompt) => {
+    const value = await request(prompt, role); const handle = await (await adapter()).start(value, () => undefined);
+    expect((await handle.done).state).toBe(prompt === 'FAIL_AUTH' ? 'needs_input' : 'unknown');
+  });
+  it.each(['executor', 'reviewer'] as const)('cancels only the owned %s worker and reports confirmed termination', async role => {
+    const value = await request('LONG', role); const handle = await (await adapter()).start(value, () => undefined);
+    expect(await handle.cancel()).toBe(true); expect((await handle.done).state).toBe('cancelled');
+  });
+  it('does not overwrite a headless protocol error with a later SUCCESS in the same chunk', async () => {
+    const value = await request('MALFORMED', 'reviewer'); const handle = await (await adapter()).start(value, () => undefined);
+    expect((await handle.done).state).toBe('unknown');
+  });
+  it('bounds initialization before a cancellable worker handle exists', async () => {
+    const value = await request();
+    const hanging: Launcher = (_command, args, options) => launcher(_command, [...args, '--hang-setup'], options);
+    const { AntigravityAdapter } = await import('../src/agents/adapters/antigravity');
+    await expect(new AntigravityAdapter(hanging, 100).start(value, () => undefined)).rejects.toThrow(/超时|closed|timeout/i);
+  });
+  it('persists the selected tool and executes it through the existing client, host and runner', async () => {
+    const value = await request(); const worker = await adapter();
+    const directory = join(value.task.project.root, 'team-data');
+    const host = await startAgentHost({ directory, build: 'antigravity-test', adapters: { antigravity: worker, codex: worker, claude: worker, grok: worker } });
+    const client = new AgentClient(directory, process.execPath, 'unused', 'antigravity-test');
+    let taskId: string | undefined;
+    try {
+      const settings = emptySettings(); settings.enabled = true; settings.executor = { tool: 'antigravity', model: 'gemini-b', effort: 'xhigh', instructions: '' }; settings.tools.antigravity = process.execPath;
+      const config = await client.saveProjectConfig(value.task.project.root, settings, 0);
+      expect((await client.getProjectConfig(value.task.project.root))?.settings.executor).toEqual(settings.executor);
+      expect((await client.capabilities('antigravity', process.execPath)).tool).toBe('antigravity');
+      const task = await client.createTask({ root: value.task.project.root, goal: 'test fourth tool', scope: ['.'], criteria: [{ id: 'C1', description: 'fixture completed' }] }); taskId = task.id;
+      const started = await client.runRole({ taskId, stepKey: 'antigravity-1', role: 'executor', expectedRevision: config.revision, prompt: 'HELLO' });
+      let page = await client.getRun(taskId, started.id);
+      for (let index = 0; index < 20 && ['queued', 'running'].includes(page.run.state); index++) { await new Promise(resolve => setTimeout(resolve, 50)); page = await client.getRun(taskId, started.id); }
+      expect(page.run).toMatchObject({ state: 'succeeded', result: 'ANTIGRAVITY_OK', binding: { tool: 'antigravity', model: 'gemini-b', effort: 'xhigh' } });
+    } finally { if (taskId) await host.runner.cancelTask(taskId); await client.dispose(); await host.close(); }
+  });
+});

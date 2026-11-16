@@ -1,0 +1,129 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { record } from "./models";
+
+const binding = "[A-Za-z_$][\\w$]*";
+const alias = "codexHelperNativeHeader";
+
+interface NativeHistoryHeader {
+  /** 会先执行原生初始化的 Header 包装文件名。 */
+  file: string;
+  /** 包装所委托的官方 Header 实现文件名。 */
+  core: string;
+  /** 实现模块对外导出的 Header 绑定名，用于识别官方已挂载的组件。 */
+  coreExport: string;
+}
+
+/** 读取可选原件备份；输入文件路径；缺失返回 undefined；权限及其它文件错误传播。 */
+async function optionalText(file: string): Promise<string | undefined> {
+  try { return await readFile(file, "utf8"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {return undefined;}
+    throw error;
+  }
+}
+
+/** 查找唯一的官方 Header 包装；输入资源目录及普通文件名；返回包装和实现的导出信息；结构歧义或文件错误抛 Error。 */
+async function nativeHeader(assets: string, files: string[]): Promise<NativeHistoryHeader> {
+  const candidates: { name: string; text: string }[] = [];
+  for (const name of files.filter(file => /^header-[a-f0-9]+\.js$/.test(file))) {
+    const text = await readFile(join(assets, name), "utf8");
+    if (new RegExp(`export\\{${binding} as Header\\};`).test(text)) {candidates.push({ name, text });}
+  }
+  if (candidates.length !== 1) {throw new Error("官方历史 Header 包装不唯一，未修改文件。");}
+  const candidate = candidates[0]!;
+  // The wrapper imports the application runtime and initializes the native Header before exporting it.
+  const wrapper = new RegExp(`^import"\\./app-initial-[a-f0-9]+\\.js";import\\{([^}]+)\\}from"\\./(header-[a-f0-9]+\\.js)";(${binding})\\(\\);export\\{(${binding}) as Header\\};\\s*$`);
+  const match = wrapper.exec(candidate.text);
+  if (!match) {throw new Error("官方原生历史 Header 初始化结构已变化，未修改文件。");}
+  const imported = match[1]!.split(",").map(item => new RegExp(`^(${binding})(?: as (${binding}))?$`).exec(item));
+  const names = imported.map(item => item?.[2] ?? item?.[1]);
+  if (imported.some(item => !item) || !names.includes(match[3]) || !names.includes(match[4]) || match[3] === match[4]) {
+    throw new Error("官方原生历史 Header 导入不匹配，未修改文件。");
+  }
+  const core = await readFile(join(assets, match[2]!), "utf8");
+  if (!["codex.recentTasksMenu.tooltip", "Chat history", "open-recent-tasks-menu"].every(text => core.includes(text))) {
+    throw new Error("官方 Header 不再包含已识别的原生历史弹窗，未修改文件。");
+  }
+  return { file: candidate.name, core: match[2]!, coreExport: imported[names.indexOf(match[4])]![1]! };
+}
+
+/** 检查页面是否已经导入并渲染同一个原生 Header；输入 ESM 原文及 Header 来源；返回检测结果；未知相关导入结构抛 Error。 */
+function hasNativeHeader(original: string, header: NativeHistoryHeader): boolean {
+  const imports = Array.from(original.matchAll(/import\{([^}]+)\}from"\.\/(header-[a-f0-9]+\.js)";/g));
+  for (const file of [header.file, header.core]) {
+    const related = imports.filter(item => item[2] === file);
+    if (original.includes(file) && related.length === 0) {
+      throw new Error("官方 Header 页面导入结构已变化，未修改文件。");
+    }
+    for (const item of related) {
+      for (const imported of item[1]!.split(",")) {
+        const entry = new RegExp(`^(${binding})(?: as (${binding}))?$`).exec(imported);
+        if (!entry) {throw new Error("官方 Header 页面导入结构已变化，未修改文件。");}
+        const exported = file === header.file ? "Header" : header.coreExport;
+        if (entry[1] !== exported) {continue;}
+        const local = (entry[2] ?? entry[1]).replace(/\$/g, "\\$");
+        if (new RegExp(`\\(0,${binding}\\.jsxs?\\)\\(${local},`).test(original)) {return true;}
+      }
+    }
+  }
+  return false;
+}
+
+/** 在已识别的新建页中插入原生 Header；输入原件及 Header 来源；返回新 ESM，已原生挂载时返回原文；布局或绑定歧义抛 Error。 */
+function historyPage(original: string, header: NativeHistoryHeader): string {
+  if (original.includes(alias)) {throw new Error("历史页面含未确认的适配，缺少可用原件备份。");}
+  if (Array.from(original.matchAll(new RegExp(`export\\{${binding} as NewThreadPanelPage\\}`, "g"))).length !== 1) {
+    throw new Error("官方新建页面结构已变化，未修改文件。");
+  }
+  if (hasNativeHeader(original, header)) {return original;}
+  const imports = Array.from(original.matchAll(/import\{[^}]+\}from"\.\/codex-home-announcements-[a-f0-9]+\.js";/g));
+  const roots = Array.from(original.matchAll(new RegExp('"data-vscode-context":`\\{"chatgpt\\.supportsNewChatMenu": true\\}`,children:\\(0,(' + binding + ')\\.jsxs\\)\\(`div`,\\{className:`relative flex h-full flex-col`,children:\\[(' + binding + '),(' + binding + ')\\]\\}\\)', "g")));
+  if (imports.length !== 1 || roots.length !== 1 || roots[0]![2] === roots[0]![3]) {
+    throw new Error("官方新建页面结构不唯一或已变化，未修改文件。");
+  }
+  const root = roots[0]!;
+  const children = `children:[${root[2]},${root[3]}]`;
+  const nextRoot = root[0].replace(children, `children:[(0,${root[1]}.jsx)(${alias},{}),${root[2]},${root[3]}]`);
+  return original.replace(root[0], nextRoot)
+    .replace(imports[0]![0], imports[0]![0] + `import{Header as ${alias}}from"./${header.file}";`);
+}
+
+/** 补回官方新建页的原生历史入口；输入当前官方扩展目录；返回是否写入；结构、备份或文件异常传播。 */
+export async function installOfficialHistory(officialRoot: string): Promise<boolean> {
+  const pkg = record(JSON.parse(await readFile(join(officialRoot, "package.json"), "utf8")) as unknown);
+  if (pkg?.["publisher"] !== "openai" || pkg["name"] !== "chatgpt") {
+    throw new Error("目标目录不是官方 Codex 扩展，未修改文件。");
+  }
+  const assets = join(officialRoot, "webview", "assets");
+  const files = (await readdir(assets, { withFileTypes: true })).filter(entry => entry.isFile()).map(entry => entry.name);
+  const pages = files.filter(file => /^new-thread-panel-page-[a-f0-9]+\.js$/.test(file));
+  if (pages.length !== 1) {throw new Error("官方新建历史页面不唯一，未修改文件。");}
+  const header = await nativeHeader(assets, files);
+  const page = pages[0]!;
+  const file = join(assets, page);
+  const current = await readFile(file, "utf8");
+  const backup = join(officialRoot, ".codex-helper-backup", "webview", "assets", page);
+  const saved = await optionalText(backup);
+  const original = saved ?? current;
+  const next = historyPage(original, header);
+  if (saved !== undefined && current !== original && current !== next) {
+    throw new Error("官方历史页面已有其它修改，拒绝覆盖。");
+  }
+  if (current === next) {return false;}
+  await mkdir(dirname(backup), { recursive: true });
+  try { await writeFile(backup, original, { encoding: "utf8", flag: "wx" }); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST" || await readFile(backup, "utf8") !== original) {throw error;}
+  }
+  const latest = await readFile(file, "utf8");
+  if (latest === next) {return false;} // Another VS Code window completed the same repair.
+  if (latest !== current) {throw new Error("历史页面在适配期间被修改，已停止写入。");}
+  const temp = `${file}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temp, next, "utf8");
+    await rename(temp, file);
+  } finally { await rm(temp, { force: true }); }
+  return true;
+}

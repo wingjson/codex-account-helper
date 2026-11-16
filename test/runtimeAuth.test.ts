@@ -1,0 +1,172 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type * as vscode from "vscode";
+import { parseAuth } from "../src/accounts";
+import type { AuthFile } from "../src/models";
+
+const ports = vi.hoisted(() => ({ native: vi.fn(), fetch: vi.fn(), owned: vi.fn() }));
+vi.mock("vscode", () => ({
+  EventEmitter: class { event = () => ({ dispose() {} }); fire() {} dispose() {} },
+  workspace: { workspaceFolders: [], getConfiguration: () => ({ get: (key: string, fallback: unknown) => key === "autoResumeEnabled" ? false : fallback }) },
+}));
+vi.mock("../src/bridge", () => ({ refreshOfficialAuth: ports.native, bridgeViews: async () => [] }));
+vi.mock("../src/cockpitCredentials", () => ({ CockpitCredentials: class { load = ports.owned; } }));
+vi.mock("undici", () => ({ fetch: ports.fetch, EnvHttpProxyAgent: class { async close() {} }, ProxyAgent: class { async close() {} } }));
+import { Runtime } from "../src/runtime";
+import { Provider } from "../src/provider";
+
+let root = "", home = "";
+const runtimes: Runtime[] = [];
+const makeAuth = (name: string, generation: number, expires = 4102444800): AuthFile => parseAuth({
+  tokens: {
+    id_token: `e30.${Buffer.from(JSON.stringify({ email: `${name}@example.invalid` })).toString("base64url")}.fixture`,
+    access_token: `e30.${Buffer.from(JSON.stringify({ exp: expires, iat: 1800000000 + generation })).toString("base64url")}.fixture`,
+    refresh_token: `fixture-${name}-r${generation}`, account_id: `fixture-${name}`,
+  }, last_refresh: new Date((1800000000 + generation) * 1000).toISOString(),
+}).auth;
+const official = () => join(home, "auth.json");
+const saveOfficial = (auth: AuthFile) => writeFile(official(), JSON.stringify(auth));
+
+beforeEach(async () => {
+  root = await mkdtemp(join(tmpdir(), "helper-auth-runtime-")); home = join(root, "home");
+  await mkdir(home); vi.stubEnv("CODEX_HOME", home); vi.clearAllMocks();
+  ports.owned.mockResolvedValue(undefined);
+  vi.spyOn(Provider.prototype, "quota").mockResolvedValue({ quota: { weekly: 90, checkedAt: Date.now() } });
+  vi.spyOn(Provider.prototype, "listResetCredits").mockResolvedValue({ availableCount: 0, credits: [], checkedAt: Date.now() });
+  ports.native.mockImplementation(async () => { await saveOfficial(makeAuth("a", 2)); });
+  ports.fetch.mockImplementation(async () => new Response("{}"));
+});
+afterEach(async () => {
+  for (const runtime of runtimes.splice(0)) runtime.dispose();
+  vi.restoreAllMocks(); vi.useRealTimers(); vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true });
+});
+
+async function setup() {
+  const secrets = new Map<string, string>();
+  const context = {
+    globalStorageUri: { fsPath: join(root, "store") }, logUri: { fsPath: join(root, "window", "exthost", "helper") },
+    secrets: { get: async (key: string) => secrets.get(key), store: async (key: string, value: string) => { secrets.set(key, value); } },
+  } as unknown as vscode.ExtensionContext;
+  const runtime = new Runtime(context); runtimes.push(runtime);
+  vi.spyOn(runtime.views, "inUse").mockResolvedValue(false);
+  const a = parseAuth(makeAuth("a", 0)), b = parseAuth(makeAuth("b", 0));
+  await runtime.store.saveAuth(a.account.id, a.auth); await runtime.store.saveAuth(b.account.id, b.auth);
+  await runtime.store.update(state => ({ ...state, accounts: [a.account, b.account] }));
+  return { runtime, a, b, context };
+}
+
+it("recovers an inactive quarantined account from the external owner's new generation before querying", async () => {
+  const { runtime, a, b } = await setup(); await saveOfficial(b.auth);
+  const latest = makeAuth("a", 2);
+  const { authVersion } = await import("../src/credentials");
+  await runtime.store.update(state => ({ ...state, accounts: state.accounts.map(account => account.id === a.account.id
+    ? { ...account, authRefreshFailure: { version: authVersion(a.auth), message: "旧刷新令牌被使用" } } : account) }));
+  ports.owned.mockImplementation(async (account: { id: string }) => account.id === a.account.id ? { auth: latest, renewalManaged: true } : undefined);
+  await runtime.refreshAll();
+  // 当前账号优先，备用账号仍必须使用其所有者的新代际凭据。
+  expect(vi.mocked(Provider.prototype.quota).mock.calls.map(([auth]) => auth)).toEqual([b.auth, latest]);
+  expect((await runtime.store.state()).accounts[0]?.authRefreshFailure).toBeUndefined();
+  expect((await runtime.store.state()).accounts[0]?.error).toBeUndefined();
+  expect(ports.native).not.toHaveBeenCalled(); expect(ports.fetch).not.toHaveBeenCalled();
+  expect(JSON.parse(await readFile(official(), "utf8"))).toEqual(b.auth);
+});
+
+it("switching uses the target owner's fresh credentials rather than a stale imported snapshot", async () => {
+  const { runtime, a, b } = await setup(); await saveOfficial(a.auth);
+  const latest = makeAuth("b", 2);
+  ports.owned.mockImplementation(async (account: { id: string }) => account.id === b.account.id ? { auth: latest, renewalManaged: true } : undefined);
+  expect(await runtime.switchAccount(b.account.id)).toBe(true);
+  expect(JSON.parse(await readFile(official(), "utf8"))).toEqual(latest);
+  expect(ports.native).not.toHaveBeenCalled(); expect(ports.fetch).not.toHaveBeenCalled();
+});
+
+it("switching rereads the owner's target generation after delegated workers reach the auth barrier", async () => {
+  const { runtime, a, b, context } = await setup(); await saveOfficial(a.auth);
+  let target = makeAuth("b", 1);
+  ports.owned.mockImplementation(async (account: { id: string }) => account.id === b.account.id ? { auth: target, renewalManaged: true } : undefined);
+  const guarded = new Runtime(context, {
+    prepareCodexAuthSwitch: vi.fn().mockImplementation(async () => { target = makeAuth("b", 2); return { id: "fixture-barrier", home }; }),
+    finishCodexAuthSwitch: vi.fn().mockResolvedValue(undefined),
+  });
+  runtimes.push(guarded); vi.spyOn(guarded.views, "inUse").mockResolvedValue(false);
+  expect(await guarded.switchAccount(b.account.id)).toBe(true);
+  expect(JSON.parse(await readFile(official(), "utf8"))).toEqual(target);
+  expect((await runtime.store.auth(b.account.id)).tokens.refresh_token).toBe("fixture-b-r2");
+});
+
+it("quota and reset reads use official rotated credentials and retain them for later switches", async () => {
+  const { runtime, a } = await setup(); await saveOfficial(makeAuth("a", 1));
+  await runtime.refreshAll();
+  expect(vi.mocked(Provider.prototype.quota).mock.calls[0]?.[0].tokens.refresh_token).toBe("fixture-a-r1");
+  expect(vi.mocked(Provider.prototype.listResetCredits).mock.calls[0]?.[0].tokens.refresh_token).toBe("fixture-a-r1");
+  expect((await runtime.store.auth(a.account.id)).tokens.refresh_token).toBe("fixture-a-r1");
+});
+
+it("switch A to B to A saves the latest official generation before leaving A", async () => {
+  const { runtime, a, b } = await setup(); await saveOfficial(makeAuth("a", 1));
+  expect(await runtime.switchAccount(b.account.id)).toBe(true);
+  expect(await runtime.switchAccount(a.account.id)).toBe(true);
+  expect(JSON.parse(await readFile(official(), "utf8")).tokens.refresh_token).toBe("fixture-a-r1");
+});
+
+it("switching rejects credentials stored under the wrong account without touching official auth", async () => {
+  const { runtime, a, b } = await setup(); await saveOfficial(a.auth);
+  await runtime.store.saveAuth(b.account.id, a.auth);
+  await expect(runtime.switchAccount(b.account.id)).rejects.toThrow(/身份|匹配/);
+  expect(JSON.parse(await readFile(official(), "utf8"))).toEqual(a.auth);
+});
+
+it("outgoing credentials are captured after delegated Codex workers finish their auth barrier", async () => {
+  const { runtime, a, b, context } = await setup(); await saveOfficial(makeAuth("a", 1));
+  const prepare = vi.fn().mockResolvedValue("fixture-barrier");
+  prepare.mockImplementationOnce(async () => { await saveOfficial(makeAuth("a", 2)); return "fixture-barrier"; });
+  const guarded = new Runtime(context, { prepareCodexAuthSwitch: prepare, finishCodexAuthSwitch: vi.fn().mockResolvedValue(undefined) });
+  runtimes.push(guarded); vi.spyOn(guarded.views, "inUse").mockResolvedValue(false);
+  await guarded.switchAccount(b.account.id); await runtime.switchAccount(a.account.id);
+  expect(JSON.parse(await readFile(official(), "utf8")).tokens.refresh_token).toBe("fixture-a-r2");
+});
+
+it("importing newer credentials repairs the currently active account without replacing it with a stale copy", async () => {
+  const { runtime, a } = await setup(); await saveOfficial(a.auth);
+  const incoming = join(root, "incoming.json"); await writeFile(incoming, JSON.stringify(makeAuth("a", 1)));
+  expect(await runtime.importFiles([incoming])).toBe(1);
+  expect(JSON.parse(await readFile(official(), "utf8")).tokens.refresh_token).toBe("fixture-a-r1");
+});
+
+it("an expired active account renews through the existing official process, with zero helper OAuth posts", async () => {
+  const { runtime, a } = await setup(); const expired = makeAuth("a", 1, 1);
+  await saveOfficial(expired); await runtime.store.saveAuth(a.account.id, expired);
+  vi.mocked(Provider.prototype.quota).mockRestore();
+  await runtime.refreshAll();
+  expect(ports.native).toHaveBeenCalledTimes(1);
+  expect(ports.fetch.mock.calls.every(([url]) => !String(url).includes("oauth/token"))).toBe(true);
+  expect((await runtime.store.auth(a.account.id)).tokens.refresh_token).toBe("fixture-a-r2");
+  expect((await runtime.store.state()).accounts[0]?.error).toBeUndefined();
+});
+
+it("two windows check every minute but renew a due active generation only once ahead of native expiry", async () => {
+  const { runtime, a, context } = await setup();
+  const due = makeAuth("a", 1, Math.floor(Date.now() / 1000) + 600);
+  await saveOfficial(due); await runtime.store.saveAuth(a.account.id, due);
+  const other = new Runtime(context); runtimes.push(other); vi.spyOn(other.views, "inUse").mockResolvedValue(true);
+  vi.mocked(runtime.views.inUse).mockResolvedValue(true);
+  for (const instance of [runtime, other]) Object.assign(instance, { initializing: false, lastAll: Date.now(), lastCurrent: Date.now() });
+  const tick = (instance: Runtime) => (instance as unknown as { tick(): Promise<void> }).tick();
+  await Promise.all([tick(runtime), tick(other)]);
+  expect(ports.native).toHaveBeenCalledTimes(1);
+  vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(Date.now() + 61000);
+  await Promise.all([tick(runtime), tick(other)]);
+  expect(ports.native).toHaveBeenCalledTimes(1);
+  expect(ports.fetch).not.toHaveBeenCalled();
+});
+
+it("a healthy active credential is synchronized by the periodic check without rotating it", async () => {
+  const { runtime, a } = await setup(); await saveOfficial(makeAuth("a", 1));
+  vi.mocked(runtime.views.inUse).mockResolvedValue(true);
+  Object.assign(runtime, { initializing: false, lastAll: Date.now(), lastCurrent: Date.now() });
+  await (runtime as unknown as { tick(): Promise<void> }).tick();
+  expect(ports.native).not.toHaveBeenCalled(); expect(ports.fetch).not.toHaveBeenCalled();
+  expect((await runtime.store.auth(a.account.id)).tokens.refresh_token).toBe("fixture-a-r1");
+});

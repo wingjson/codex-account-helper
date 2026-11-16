@@ -1,0 +1,35 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { startAgentHost } from '../src/agents/host';
+import { AgentClient } from '../src/agents/client';
+import { createTeamServer } from '../src/agents/mcp';
+import { emptySettings } from '../src/agents/contracts';
+const roots:string[]=[];const cleanup:(()=>Promise<void>)[]=[];
+afterEach(async()=>{for(const close of cleanup.splice(0))await close();for(const root of roots.splice(0))await rm(root,{recursive:true,force:true});});
+describe('Codex MCP interface',()=>{
+ it('exposes discoverable tools, reads project settings and rejects disabled submission',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'helper-agent-mcp-'));roots.push(root);const data=join(root,'private');
+  const host=await startAgentHost({directory:data,build:'fixture'});cleanup.push(()=>host.close());
+  const local=new AgentClient(data,process.execPath,'unused','fixture');cleanup.push(async()=>local.dispose());
+  await local.saveProjectConfig(root,emptySettings(),0);
+  const server=createTeamServer(local);const client=new Client({name:'acceptance-client',version:'1'});
+  const [left,right]=InMemoryTransport.createLinkedPair();await server.connect(left);await client.connect(right);cleanup.push(()=>client.close());cleanup.push(()=>server.close());
+  const tools=await client.listTools();expect(tools.tools.map(x=>x.name)).toContain('run_role');
+  expect(tools.tools.map(x=>x.name)).toContain('list_projects');
+  const projects=await client.callTool({name:'list_projects',arguments:{}});
+  expect(JSON.parse(projects.content.find(x=>x.type==='text')?.text??'[]')[0].project.root).toBe(root);
+  const state=await client.callTool({name:'get_project_config',arguments:{root}});expect(state.isError).not.toBe(true);
+  const body=state.content.find(x=>x.type==='text');expect(JSON.parse(body?.text??'{}').settings.enabled).toBe(false);
+  const result=await client.callTool({name:'create_task',arguments:{root,goal:'request',scope:['.'],criteria:[{id:'C1',description:'works'}]}});
+  expect(result.isError).toBe(true);
+  expect(await local.listTasks(root)).toHaveLength(0);
+  await local.saveProjectConfig(root,{...emptySettings(),enabled:true,executor:{tool:'codex',model:null,effort:null,instructions:''},tools:{codex:process.execPath,claude:null,grok:null}},1);
+  const task=await local.createTask({root,goal:'not started',scope:['missing.txt'],criteria:[{id:'C1',description:'works'}]});
+  const closed=await client.callTool({name:'close_task',arguments:{taskId:task.id,status:'incomplete',evidence:[{criterionId:'C1',status:'not_run',evidence:'not started'}]}});
+  expect(JSON.parse(closed.content.find(x=>x.type==='text')?.text??'{}')).not.toHaveProperty('baseline');
+ });
+});

@@ -1,0 +1,144 @@
+{
+  "name": "codex-account-helper",
+  "displayName": "Codex 账号助手",
+  "description": "Codex account switching, task recovery, context handoff, and configurable agent collaboration for VS Code.",
+  "version": "1.5.9-pre.38",
+  "publisher": "local-tools",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.101.0",
+    "node": ">=22.13.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "extensionDependencies": [
+    "openai.chatgpt"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "codexAccountHelper.collaboration",
+        "title": "Codex 账号助手：配置轻量协作"
+      },
+      {
+        "command": "codexAccountHelper.open",
+        "title": "Codex 账号助手：打开账号管理"
+      },
+      {
+        "command": "codexAccountHelper.import",
+        "title": "Codex 账号助手：导入 auth.json"
+      },
+      {
+        "command": "codexAccountHelper.refresh",
+        "title": "Codex 账号助手：刷新全部额度"
+      },
+      {
+        "command": "codexAccountHelper.refreshLogin",
+        "title": "Codex 账号助手：刷新当前登录"
+      },
+      {
+        "command": "codexAccountHelper.switch",
+        "title": "Codex 账号助手：切换账号"
+      },
+      {
+        "command": "codexAccountHelper.recover",
+        "title": "Codex 账号助手：恢复原对话与任务"
+      },
+      {
+        "command": "codexAccountHelper.installBridge",
+        "title": "Codex 账号助手：修复历史入口与页面适配"
+      }
+    ],
+    "configuration": {
+      "title": "Codex 账号助手",
+      "properties": {
+        "codexAccountHelper.nodeExecutable": {
+          "type": "string",
+          "default": "",
+          "description": "独立协作宿主使用的原生 Node 22.13+ 可执行文件。留空从 PATH 检测；不能填写 VS Code、Electron 或 shell 命令。"
+        },
+        "codexAccountHelper.autoSwitchEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "当前账号达到剩余额度阈值时，自动选择可用账号。"
+        },
+        "codexAccountHelper.autoResumeEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "切号后自动重载 VS Code，并继续此前运行但尚未完成的原任务。"
+        },
+        "codexAccountHelper.autoContextHandoffEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "首次观察到新压缩后，等待原轮次完成，自动生成摘要并在全新 Codex 对话中接续。保留旧对话；用户停止、状态不明或提交结果不确定时不自动重试。"
+        },
+        "codexAccountHelper.hourlyThreshold": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0,
+          "maximum": 20,
+          "description": "五小时剩余额度低于或等于此百分比时切号。"
+        },
+        "codexAccountHelper.weeklyThreshold": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 20,
+          "description": "周剩余额度低于或等于此百分比时切号。"
+        },
+        "codexAccountHelper.refreshMinutes": {
+          "type": "number",
+          "default": 10,
+          "minimum": 1,
+          "maximum": 60,
+          "description": "全部账号额度刷新间隔，单位为分钟。"
+        },
+        "codexAccountHelper.currentRefreshSeconds": {
+          "type": "integer",
+          "default": 60,
+          "minimum": 15,
+          "maximum": 300,
+          "description": "当前账号额度检查间隔，单位为秒；只检查额度，不按时间强制切号。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "vitest run --config vitest.lite.config.mts",
+    "lint": "eslint src",
+    "verify": "npm run lint && tsc -p tsconfig.json --noEmit",
+    "compile": "tsc -p tsconfig.json --noEmit && node tools/build.mjs",
+    "package": "npm run compile && vsce package --no-yarn --no-dependencies --out codex-account-helper.vsix"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "2.2.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "undici": "6.29.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^20.16.11",
+    "@types/vscode": "^1.101.0",
+    "@typescript-eslint/eslint-plugin": "^8.61.0",
+    "@typescript-eslint/parser": "^8.61.0",
+    "@vscode/vsce": "^4.0.0",
+    "esbuild": "0.25.12",
+    "eslint": "^10.5.0",
+    "happy-dom": "21.0.4",
+    "typescript": "^5.7.2",
+    "vitest": "^4.1.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wingjson/codex-account-helper.git"
+  },
+  "homepage": "https://github.com/wingjson/codex-account-helper#readme",
+  "bugs": {
+    "url": "https://github.com/wingjson/codex-account-helper/issues"
+  }
+}

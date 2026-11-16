@@ -1,0 +1,178 @@
+import { Readable, Writable } from "node:stream";
+import { isAbsolute, relative, resolve, sep } from "node:path";
+import { client, methods, ndJsonStream, type NewSessionResponse, type RequestPermissionRequest } from "@agentclientprotocol/sdk";
+import { record } from "../../models";
+import { localTimeContext } from "../localTimeContext";
+import type { Capabilities, ToolProfile, WorkerAdapter, WorkerEvent, WorkerHandle, WorkerRequest, WorkerResult } from "../contracts";
+import { checkExecutable, diagnostic, event, field, jsonWorker, launch, stopProcess, type Launcher } from "./process";
+
+type Options = NonNullable<NewSessionResponse["configOptions"]>;
+
+/** 读取实际会话配置项；输入最新选项与类别；返回选项或空值；不抛异常。 */
+function option(options: Options, category: string): Options[number] | undefined {
+  return options.find(value => value.category === category || value.id === category);
+}
+/** 读取 ACP 选择项及分组项；输入配置项；返回允许值；不抛异常。 */
+function values(value: unknown): string[] {
+  const choices = record(value)?.["options"];
+  if (!Array.isArray(choices)) {return [];}
+  return choices.flatMap(choice => {
+    const id = field(choice, "value"), nested = record(choice)?.["options"];
+    return id ? [id] : Array.isArray(nested) ? nested.map(row => field(row, "value")).filter((id): id is string => id !== null) : [];
+  });
+}
+/** 校验写操作的明确位置在项目内；输入权限请求与根目录；返回是否允许；不抛异常。 */
+function inside(permission: RequestPermissionRequest, root: string): boolean {
+  const locations = permission.toolCall.locations;
+  return !!locations?.length && locations.every(location => {
+    const path = relative(resolve(root), resolve(root, location.path));
+    return !isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`);
+  });
+}
+
+/** Antigravity 官方 ACP；沿用插件下载的原生 CLI 和登录，不主动发起 OAuth。 */
+export class AntigravityAdapter implements WorkerAdapter {
+  /** 输入进程边界和握手超时毫秒数；无返回；不启动进程，不抛异常。 */
+  constructor(private readonly launcher: Launcher = launch, private readonly setupMilliseconds = 15000) {}
+
+  /** 打开执行者 ACP；输入入口、目录、权限和通知处理、可选作业 ID；返回连接；启动/握手失败核实停止后抛出。 */
+  private async open(profile: ToolProfile, root: string, permission: (value: RequestPermissionRequest) => { outcome: { outcome: "cancelled" } | { outcome: "selected"; optionId: string } }, update: (value: unknown) => void, jobId?: string) {
+    await checkExecutable(profile.command);
+    const child = this.launcher(profile.command, ["acp", "--app-data-dir", "antigravity"], { cwd: root, windowsHide: true, detached: true, env: { ...process.env, ...(jobId ? { CODEX_TEAM_JOB_ID: jobId } : {}) } });
+    child.stderr.resume();
+    const app = client({ name: "codex-account-helper" })
+      .onRequest(methods.client.session.requestPermission, ({ params }) => permission(params))
+      .onNotification(methods.client.session.update, ({ params }) => update(params));
+    const connection = app.connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)));
+    child.once("error", () => connection.close(new Error("Antigravity 入口无法启动。")));
+    const timer = setTimeout(() => { connection.close(new Error("Antigravity 握手超时。")); void stopProcess(child); }, this.setupMilliseconds);
+    try {
+      const init = await connection.agent.request(methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "codex-account-helper", version: "1" } });
+      return { child, connection, loadSession: init.agentCapabilities?.loadSession === true };
+    } catch (error) { connection.close(); await stopProcess(child); throw error; }
+    finally { clearTimeout(timer); }
+  }
+
+  /** 通过原生受限 JSONL 做只读审查；输入角色与回调；返回受守护句柄；启动错误抛出，权限软拒绝不能判成功。 */
+  private review(request: WorkerRequest, emit: (event: WorkerEvent) => void): Promise<WorkerHandle> {
+    // 当前 native ACP 不采用前置 --settings；headless 的 Ask 已通过真实写入拒绝测试。
+    // 只覆盖本轮 ask，不覆盖用户 deny/allow；无交互的 headless 自动拒绝这些操作。
+    const settings = { permissions: { ask: ["write_file(*)", "command(*)", "unsandboxed(*)", "mcp(*)", "execute_url(*)"] } };
+    const args = ["--settings", JSON.stringify(settings), "--input-format", "stream-json", "--output-format", "stream-json", "--mode", "plan"];
+    if (request.run.binding.model) {args.push("--model", request.run.binding.model);}
+    if (request.run.binding.effort) {args.push("--effort", request.run.binding.effort);}
+    if (request.resumeSession) {args.push("--conversation", request.resumeSession);}
+    const input = { event: "user", message: { content: `${localTimeContext()}\n${request.run.prompt}` } };
+    let denied = false;
+    return jsonWorker({ ...request, run: { ...request.run, prompt: JSON.stringify(input) + "\n" } }, args, (value, state) => {
+      if (state.terminal) {return;}
+      const kind = field(value, "event");
+      const item = record(value);
+      if (kind === "init") {
+        const session = field(value, "conversation_id"), model = field(item?.["init"], "model");
+        if (session) {event(emit, "session", session);}
+        if (model) {event(emit, "model", model);}
+      }
+      if (kind === "step_update") {
+        const step = record(item?.["step_update"]);
+        if (field(step, "step_type") === "agent_response") {
+          const chunk = field(step, "text_delta");
+          if (chunk) {state.text += chunk; event(emit, "text", chunk);}
+        }
+        if (field(step, "step_type") === "tool") {
+          const error = field(record(step?.["tool_info"])?.["error"], "message");
+          if (error && /permission|denied|认证|权限/i.test(error)) {denied = true;}
+          event(emit, "tool", field(step, "tool_name") ?? "Antigravity 工具");
+        }
+      }
+      if (kind === "result") {
+        const result = record(item?.["result"]), status = field(result, "status"), reason = diagnostic(field(result, "error") ?? "");
+        const text = field(result, "response") ?? state.text;
+        const session = field(result, "conversation_id");
+        if (session) {event(emit, "session", session);}
+        event(emit, "usage", JSON.stringify(result?.["usage"] ?? {}));
+        state.terminal = { state: denied || status === "WAITING" || /auth|log.?in|401|403|permission|denied|认证|权限/i.test(reason) ? "needs_input" : status === "SUCCESS" ? "succeeded" : status === "CANCELED" || status === "INTERRUPTED" ? "cancelled" : status === "ERROR" ? "failed" : "unknown", text, reason: denied ? "Antigravity 审查请求了只读角色不允许的操作，已由原生权限拒绝。" : reason };
+      }
+    }, this.launcher);
+  }
+
+  /** 在本轮最新配置上选择值；输入连接、会话、配置、类别及目标值；返回服务器新配置；不支持或未确认选择时抛 Error，协议错误传播。 */
+  private async select(connection: Awaited<ReturnType<AntigravityAdapter["open"]>>["connection"], sessionId: string, options: Options, category: string, wanted: string): Promise<Options> {
+    const selected = option(options, category);
+    if (!selected || !values(selected).includes(wanted)) {throw new Error(`Antigravity 不支持所选${category === "thought_level" ? "思考等级" : category === "model" ? "模型" : "模式"}：${wanted}`);}
+    const result = await connection.agent.request(methods.agent.session.setConfigOption, { sessionId, configId: selected.id, value: wanted });
+    if (option(result.configOptions, category)?.currentValue !== wanted) {throw new Error("Antigravity 未确认所选配置，已停止调用。");}
+    return result.configOptions;
+  }
+
+  /** 读取各模型实际思考等级；输入原生入口；返回可选模型，不启动推理；认证/协议错误传播并停止本次进程。 */
+  async probe(profile: ToolProfile): Promise<Capabilities> {
+    const opened = await this.open(profile, process.cwd(), () => ({ outcome: { outcome: "cancelled" } }), () => undefined);
+    const timer = setTimeout(() => { opened.connection.close(new Error("Antigravity 能力读取超时。")); void stopProcess(opened.child); }, this.setupMilliseconds);
+    try {
+      const session = await opened.connection.agent.request(methods.agent.session.new, { cwd: process.cwd(), mcpServers: [] });
+      let options = session.configOptions ?? [];
+      const models: Capabilities["models"] = [];
+      for (const id of values(option(options, "model"))) {
+        options = await this.select(opened.connection, session.sessionId, options, "model", id);
+        models.push({ id, efforts: values(option(options, "thought_level")) });
+      }
+      if (!models.length) {throw new Error("Antigravity 未提供可选模型，请在官方插件核对登录与模型授权。");}
+      return { tool: "antigravity", command: profile.command, available: true, detail: "沿用 Antigravity 插件登录；模型和等级来自原生会话，实际推理授权由服务端判断。", models, reviewSupported: true };
+    } finally { clearTimeout(timer); opened.connection.close(); if (!await stopProcess(opened.child)) {throw new Error("无法核实 Antigravity 能力探测进程已停止。");} }
+  }
+
+  /** 运行或精确加载会话；输入已选角色及事件回调；返回可取消句柄；配置/认证/启动错误抛出，运行断连标记未知且禁止重发。 */
+  async start(request: WorkerRequest, emit: (event: WorkerEvent) => void): Promise<WorkerHandle> {
+    if (request.run.role !== "executor") {return this.review(request, emit);}
+    let text = "", denied = false, cancelled = false, prompting = false;
+    const opened = await this.open(request.profile, request.task.project.root, permission => {
+      const kind = permission.toolCall.kind;
+      const read = kind === "read" || kind === "search";
+      // 原生命令请求没有 locations，使用本次进程的项目 cwd；文件编辑仍须有明确位置。
+      const write = request.run.role === "executor" && (kind === "execute" || (["edit", "delete", "move"].includes(kind ?? "") && inside(permission, request.task.project.root)));
+      const selected = read || write ? permission.options.find(value => value.kind === "allow_once") : undefined;
+      if (!selected) {denied = true;}
+      event(emit, "tool", `${kind ?? "unknown"}: ${permission.toolCall.title ?? "工具请求"}`);
+      return { outcome: selected ? { outcome: "selected", optionId: selected.optionId } : { outcome: "cancelled" } };
+    }, value => {
+      const update = record(record(value)?.["update"]);
+      if (prompting && field(update, "sessionUpdate") === "agent_message_chunk") {
+        const chunk = field(update?.["content"], "text");
+        if (chunk) {text += chunk; event(emit, "text", chunk);}
+      }
+    }, request.run.id);
+    const { connection, child } = opened;
+    const timer = setTimeout(() => { connection.close(new Error("Antigravity 会话设置超时。")); void stopProcess(child); }, this.setupMilliseconds);
+    try {
+      if (request.resumeSession && !opened.loadSession) {throw new Error("此 Antigravity 版本未声明会话恢复能力。");}
+      const session = request.resumeSession
+        ? await connection.agent.request(methods.agent.session.load, { cwd: request.task.project.root, mcpServers: [], sessionId: request.resumeSession })
+        : await connection.agent.request(methods.agent.session.new, { cwd: request.task.project.root, mcpServers: [] });
+      const sessionId = request.resumeSession ?? ("sessionId" in session ? session.sessionId : null);
+      if (typeof sessionId !== "string" || !sessionId) {throw new Error("Antigravity 未返回明确的会话 ID。");}
+      event(emit, "session", sessionId);
+      let options = await this.select(connection, sessionId, session.configOptions ?? [], "mode", request.run.role === "executor" ? "default" : "plan");
+      if (request.run.binding.model) {options = await this.select(connection, sessionId, options, "model", request.run.binding.model);}
+      if (request.run.binding.effort) {options = await this.select(connection, sessionId, options, "thought_level", request.run.binding.effort);}
+      const model = option(options, "model")?.currentValue;
+      if (typeof model === "string") {event(emit, "model", model);}
+      if (!child.pid) {throw new Error("Antigravity 执行进程未启动。");}
+      clearTimeout(timer);
+      // session/load 会重播旧消息；只将本次 prompt 后的回复作为新结果。
+      prompting = true;
+      const done = connection.agent.request(methods.agent.session.prompt, { sessionId, prompt: [{ type: "text", text: localTimeContext() }, { type: "text", text: request.run.prompt }] }).then((result): WorkerResult => ({
+        state: denied ? "needs_input" : cancelled || result.stopReason === "cancelled" ? "cancelled" : result.stopReason === "end_turn" ? "succeeded" : "failed",
+        text, reason: denied ? "Antigravity 请求了本角色不允许的操作，已停止。" : result.stopReason === "end_turn" ? "" : `Antigravity 停止：${result.stopReason}`,
+      }), (error: unknown): WorkerResult => {
+        const reason = diagnostic(String(error));
+        return { state: cancelled ? "cancelled" : /auth|log.?in|sign.?in|401|403|认证|登录/i.test(reason) ? "needs_input" : "unknown", text, reason };
+      }).then(async result => {
+        connection.close();
+        return await stopProcess(child) ? result : { state: "unknown" as const, text, reason: "无法核实 Antigravity 进程已停止，禁止重复执行。" };
+      });
+      return { pid: child.pid, done, async cancel(): Promise<boolean> { cancelled = true; await connection.agent.notify(methods.agent.session.cancel, { sessionId }).catch(() => undefined); return stopProcess(child); } };
+    } catch (error) { connection.close(); await stopProcess(child); throw error; }
+    finally { clearTimeout(timer); }
+  }
+}
