@@ -3,6 +3,7 @@ import { parseAuth, parseQuota, claims, planType } from "./accounts";
 import { record, type AuthFile, type Usage, type ResetCredits, type ResetOutcome } from "./models";
 import { parseResetCredits } from "./resetCredits";
 import { AuthRefreshError } from "./credentials";
+import { windowsSystemProxy } from "./systemProxy";
 
 const USAGE = "https://chatgpt.com/backend-api/wham/usage";
 const RESET_CREDITS = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
@@ -11,10 +12,19 @@ const CLIENT = "app_EMoamEEZ73f0CkXaXp7hrann";
 
 /** 仅调用固定官方接口的客户端；代理使用 VS Code/环境已有配置。 */
 export class Provider {
-  private readonly dispatcher: Dispatcher;
+  private dispatcher: Promise<Dispatcher> | undefined;
   /** 输入可选现有代理 URL 和凭据协调策略（默认单次官方刷新）；构造客户端；无返回；代理格式错误抛 Error。 */
-  constructor(proxy?: string, private readonly refreshStrategy: (auth: AuthFile, perform: (auth: AuthFile) => Promise<AuthFile>) => Promise<AuthFile> = (auth, perform) => perform(auth)) {
-    this.dispatcher = proxy ? new ProxyAgent(proxy) : new EnvHttpProxyAgent();
+  constructor(private readonly proxy?: string, private readonly refreshStrategy: (auth: AuthFile, perform: (auth: AuthFile) => Promise<AuthFile>) => Promise<AuthFile> = (auth, perform) => perform(auth)) {}
+  /** 显式 VS Code 代理优先；环境变量由 undici 处理，系统代理作为环境未配置时的后备。 */
+  private connection(): Promise<Dispatcher> {
+    return this.dispatcher ??= (async () => {
+      if (this.proxy?.trim()) {return new ProxyAgent(this.proxy.trim());}
+      const system = await windowsSystemProxy();
+      return new EnvHttpProxyAgent({
+        httpProxy: process.env["http_proxy"] || process.env["HTTP_PROXY"] || system,
+        httpsProxy: process.env["https_proxy"] || process.env["HTTPS_PROXY"] || process.env["http_proxy"] || process.env["HTTP_PROXY"] || system,
+      });
+    })();
   }
   /** 查询额度；输入凭据及轮换后的凭据回调；返回额度；认证/网络失败抛中文 Error。 */
   async quota(
@@ -40,7 +50,7 @@ export class Provider {
         method: "POST",
         headers: { ...this.headers(auth), "Content-Type": "application/json" },
         body: JSON.stringify({ redeem_request_id: requestId, credit_id: creditId }),
-        dispatcher: this.dispatcher,
+        dispatcher: await this.connection(),
         redirect: "error",
         signal: AbortSignal.timeout(15000),
       });
@@ -96,12 +106,16 @@ export class Provider {
       return await fetch(url, {
         method: "GET",
         headers: this.headers(auth),
-        dispatcher: this.dispatcher,
+        dispatcher: await this.connection(),
         redirect: "error",
         signal: AbortSignal.timeout(15000),
       });
-    } catch {
-      throw new Error(`无法连接官方${label}接口，请检查现有代理和网络。`);
+    } catch (error) {
+      const cause = record(record(error)?.["cause"]);
+      const code = cause?.["code"] ?? record(error)?.["code"];
+      const known = ["ECONNREFUSED", "ECONNRESET", "ENOTFOUND", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", "UNABLE_TO_VERIFY_LEAF_SIGNATURE"];
+      const detail = typeof code === "string" && known.includes(code) ? `（${code}）` : error instanceof Error && error.name === "TimeoutError" ? "（请求超时）" : "";
+      throw new Error(`无法连接官方${label}接口${detail}，请检查现有代理和网络。`);
     }
   }
   /** 单次刷新官方凭据；输入旧认证文件；返回新认证文件；抛脱敏 AuthRefreshError，terminal 表示必须更换授权，网络或服务临时失败不标记失效。 */
@@ -119,7 +133,7 @@ export class Provider {
           grant_type: "refresh_token",
           refresh_token: auth.tokens.refresh_token,
         }),
-        dispatcher: this.dispatcher,
+        dispatcher: await this.connection(),
         redirect: "error",
         signal: AbortSignal.timeout(15000),
       });
@@ -192,6 +206,6 @@ export class Provider {
   }
   /** 释放代理连接；无参数；无返回；关闭失败通过 Promise 传播。 */
   async close(): Promise<void> {
-    await this.dispatcher.close();
+    await (await this.dispatcher)?.close();
   }
 }
