@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFile, writeFile, mkdir, rename, rm } from "node:fs/promises";
 import { join, dirname } from "node:path";
+import { rspackPatches, rspackVersion } from "./rspackBridge";
 import { record } from "./models";
 
 /** 固定版本已审查的注入点，不匹配时停止，不猜测新版本内部结构。 */
@@ -108,7 +109,8 @@ export async function installOfficialBridge(
       await readFile(join(officialRoot, "package.json"), "utf8"),
     ) as unknown,
   );
-  if (pkg?.["version"] !== officialBridgeVersion) {
+  const version = pkg?.["version"];
+  if (version !== officialBridgeVersion && version !== rspackVersion) {
     throw new Error("当前官方 Codex 版本尚未适配侧边栏恢复，未修改官方文件。");
   }
   const source = await readFile(
@@ -121,7 +123,7 @@ export async function installOfficialBridge(
     next: string;
     relative: string;
   }[] = [];
-  for (const patch of patches) {
+  for (const patch of version === rspackVersion ? rspackPatches : patches) {
     const file = join(officialRoot, patch.path);
     const old = await readFile(file, "utf8");
     const backup = join(officialRoot, ".codex-helper-backup", patch.path);

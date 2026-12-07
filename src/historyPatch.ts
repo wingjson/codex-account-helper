@@ -1,6 +1,7 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { rspackVersion } from "./rspackBridge";
 import { record } from "./models";
 
 const binding = "[A-Za-z_$][\\w$]*";
@@ -99,15 +100,25 @@ export async function installOfficialHistory(officialRoot: string): Promise<bool
   const assets = join(officialRoot, "webview", "assets");
   const files = (await readdir(assets, { withFileTypes: true })).filter(entry => entry.isFile()).map(entry => entry.name);
   const pages = files.filter(file => /^new-thread-panel-page-[a-f0-9]+\.js$/.test(file));
-  if (pages.length !== 1) {throw new Error("官方新建历史页面不唯一，未修改文件。");}
-  const header = await nativeHeader(assets, files);
-  const page = pages[0]!;
+  const rspack = pkg["version"] === rspackVersion;
+  if (!rspack && pages.length !== 1) {throw new Error("官方新建历史页面不唯一，未修改文件。");}
+  const page = rspack ? "async/154740.1bc16292e3.js" : pages[0]!;
   const file = join(assets, page);
   const current = await readFile(file, "utf8");
   const backup = join(officialRoot, ".codex-helper-backup", "webview", "assets", page);
   const saved = await optionalText(backup);
   const original = saved ?? current;
-  const next = historyPage(original, header);
+  let next: string;
+  if (rspack) {
+    if (createHash("sha256").update(original).digest("hex") !== "7a4ffdc1ddaf3413b7babbe8faafc7f1ce17a08c8e7b6b77c8a374c2f87ba952") {
+      throw new Error("官方新建页面与已验证版本不同，未修改文件。");
+    }
+    // Use the same lazy Header loader as the native home page in this release.
+    next = original.replace("function v(e){return(0,r.jsx)(c.u,{awaitingGptContinuation", 'const ' + alias + '=(0,n("Bbed")._)(async()=>(await n.e(118527).then(()=>n("WjL2"))).Header,{propagateLoadError:!0});function v(e){return(0,r.jsx)(c.u,{awaitingGptContinuation')
+      .replace('className:"relative flex h-full flex-col",children:[c,M]', 'className:"relative flex h-full flex-col",children:[(0,r.jsx)(' + alias + ',{}),c,M]');
+  } else {
+    next = historyPage(original, await nativeHeader(assets, files));
+  }
   if (saved !== undefined && current !== original && current !== next) {
     throw new Error("官方历史页面已有其它修改，拒绝覆盖。");
   }

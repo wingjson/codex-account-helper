@@ -60,7 +60,7 @@ export async function bridgeViews(): Promise<BridgeView[]> {
     )
   ) {
     throw new Error(
-      "官方 Codex 侧边栏适配尚未生效，请执行“安装侧边栏适配”后重载一次 VS Code。",
+      "当前窗口尚未连接 Codex 侧边栏。请执行“Codex 账号助手：修复历史入口与页面适配”；显示安装成功后再重载窗口。",
     );
   }
   const value = record(

@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { installOfficialBridge, officialBridgeVersion } from "./bridgePatch";
 import { installOfficialHistory } from "./historyPatch";
+import { rspackVersion } from "./rspackBridge";
 import { record } from "./models";
 
 /** 生命周期检查器；ready 表示首次检查结束，check 供手动修复复用同一队列，dispose 停止接收更新。 */
@@ -25,7 +26,8 @@ export function watchOfficialUpdates(helperRoot: string, notice: (message: strin
       if (!official) {return;}
       const historyChanged = await installOfficialHistory(official.extensionPath);
       if (disposed || vscode.extensions.getExtension("openai.chatgpt")?.extensionPath !== official.extensionPath) {return;}
-      const fullChanged = record(official.packageJSON as unknown)?.["version"] === officialBridgeVersion
+      const version = record(official.packageJSON as unknown)?.["version"];
+      const fullChanged = version === officialBridgeVersion || version === rspackVersion
         ? await installOfficialBridge(official.extensionPath, helperRoot) : false;
       if (!disposed && (historyChanged || fullChanged)) {
         notice(fullChanged

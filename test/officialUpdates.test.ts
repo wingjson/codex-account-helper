@@ -36,6 +36,15 @@ it("checks the active official extension at startup without reloading a window",
   watcher.dispose();
 });
 
+it("repairs both the history page and bridge for the Rspack release", async () => {
+  ports.official = { extensionPath: "C:/official/rspack", packageJSON: { version: "26.1201.41126" } };
+  const watcher = watchOfficialUpdates("C:/helper", vi.fn());
+  await watcher.ready;
+  expect(ports.history).toHaveBeenCalledWith("C:/official/rspack");
+  expect(ports.bridge).toHaveBeenCalledWith("C:/official/rspack", "C:/helper");
+  watcher.dispose();
+});
+
 it("rechecks a newly selected version and only applies structural history to unknown versions", async () => {
   const watcher = watchOfficialUpdates("C:/helper", vi.fn());
   await watcher.ready;
