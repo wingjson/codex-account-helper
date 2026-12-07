@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import { mkdir, copyFile } from "node:fs/promises";
-import { join, dirname } from "node:path";
-import { createHash } from "node:crypto";
+import { join } from "node:path";
+import { recoveryWorkspaceKey } from "../media/official-bridge.cjs";
 import { parseAuth } from "./accounts";
 import type { Account, AuthFile, RecoveryRecord, ViewSnapshot } from "./models";
 import { atomicJson, readJson, withLock } from "./coordination";
@@ -118,16 +118,6 @@ export class Store {
 
 /** 将工作区和 Codex home 绑定为非明文存储键；输入路径集合；返回 SHA256 前 24 位；不抛异常。 */
 export function workspaceKey(home: string, logDirectory: string): string {
-  const value = [
-    home,
-    dirname(dirname(logDirectory)),
-    vscode.workspace.workspaceFile?.toString() ?? "",
-    ...(vscode.workspace.workspaceFolders ?? []).map(
-      (folder) => folder.uri.fsPath,
-    ),
-  ].join("|");
-  return createHash("sha256")
-    .update(process.platform === "win32" ? value.toLowerCase() : value)
-    .digest("hex")
-    .slice(0, 24);
+  return recoveryWorkspaceKey(home, logDirectory, vscode.workspace.workspaceFile?.toString() ?? "",
+    (vscode.workspace.workspaceFolders ?? []).map(folder => folder.uri.fsPath));
 }

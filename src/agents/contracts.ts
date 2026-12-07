@@ -1,7 +1,12 @@
 import { z } from "zod";
 
-export const toolSchema = z.enum(["codex", "claude", "grok", "antigravity"]);
+export const toolSchema = z.enum(["codex", "claude", "grok", "antigravity", "claude-cage"]);
 export type ToolId = z.infer<typeof toolSchema>;
+const planningRoleSchema = z.enum(["planReviewer", "planReviewer2"]);
+export type PlanningRole = z.infer<typeof planningRoleSchema>;
+const runRoleSchema = z.enum(["coordinator", "cageEditor", "executor", "reviewer", "reviewer2", ...planningRoleSchema.options]);
+export const coordinatorStageSchema = z.enum(["plan", "finalize", "accept"]);
+
 export const roleSchema = z.object({
   tool: toolSchema.describe("实际调用的本机工具"),
   model: z.string().trim().min(1).max(160).nullable().describe("模型 ID/别名，空值沿用工具默认"),
@@ -9,6 +14,8 @@ export const roleSchema = z.object({
   instructions: z.string().max(4000).describe("该角色的补充职责"),
 }).strict();
 export type RoleBinding = z.infer<typeof roleSchema>;
+/** Antigravity 原生模型 ID 中独立的 Neon 名称段，也兼容旧设置里的 neon。 */
+export const neonModelPattern = /(?:^|[-_])neon(?:$|[-_])/i;
 export const limitsSchema = z.object({
   reworks: z.number().int().min(0).max(5).describe("初次执行之后最多返工轮数"),
   runMinutes: z.number().int().min(0).max(120).describe("单次运行时限，分钟；0 表示不限时，默认 0"),
@@ -17,14 +24,21 @@ export const limitsSchema = z.object({
 export const toolsSchema = z.object({
   codex: z.string().max(4096).nullable(),
   claude: z.string().max(4096).nullable(),
+  "claude-cage": z.string().max(4096).nullable().optional(),
   grok: z.string().max(4096).nullable(),
   antigravity: z.string().max(4096).nullable().default(null).describe("Antigravity 原生入口；未选择时为空"),
 }).strict();
 export const editableConfigSchema = z.object({
+  coordinator: roleSchema.nullable().optional().describe("总负责人，负责方案、定稿与验收；空值沿用当前对话"),
+  cageEditor: roleSchema.nullable().optional().describe("Cage 发送前的话术润色者，使用 Codex 或 Antigravity；空值沿用 Codex"),
   enabled: z.boolean(), executor: roleSchema.nullable(), reviewer: roleSchema.nullable(),
+  reviewer2: roleSchema.nullable().optional().describe("第二位獨立審查者，使用同一版執行產物。"),
   planReviewer: roleSchema.nullable().optional().describe("只读规划互审者；缺省或空值沿用代码审查者，不改写原角色配置"),
+  planReviewer2: roleSchema.nullable().optional().describe("第二位独立的只读规划互审者；空值表示不启用。"),
   tools: toolsSchema, limits: limitsSchema,
-}).strict().refine(x => !x.enabled || x.executor !== null, "请先选择执行者，再启用协作。");
+}).strict().refine(x => !x.enabled || x.executor !== null, "请先选择执行者，再启用协作。")
+  .refine(x => x.executor?.tool !== "claude-cage", "Claude Cage 用于只读规划与文字审查。")
+  .refine(x => !x.cageEditor || x.cageEditor.tool === "codex" || x.cageEditor.tool === "antigravity", "Cage 话术润色请选择 Codex 或 Antigravity。");
 export type EditableConfig = z.infer<typeof editableConfigSchema>;
 export const projectSchema = z.object({ id: z.string().regex(/^[a-f0-9]{32}$/), root: z.string().min(1) }).strict();
 export type ProjectIdentity = z.infer<typeof projectSchema>;
@@ -38,7 +52,7 @@ export const taskInputSchema = z.object({
   root: z.string().min(1), goal: z.string().min(1).max(12000),
   scope: z.array(z.string().min(1).max(2000)).min(1).max(100),
   criteria: z.array(criterionSchema).min(1).max(30),
-  planReview: z.boolean().optional().describe("是否要求只读规划互审及主 Codex 定稿；缺省或 false 保持直接执行流程"),
+  planReview: z.boolean().optional().describe("是否要求只读规划互审及总负责人 定稿；缺省或 false 保持直接执行流程"),
 }).strict().refine(x => new Set(x.criteria.map(c => c.id)).size === x.criteria.length, "验收条件 ID 必须唯一。");
 export type TaskInput = z.infer<typeof taskInputSchema>;
 export const findingSchema = z.object({
@@ -50,6 +64,19 @@ export const reviewSchema = z.object({ findings: z.array(findingSchema).max(50) 
 export const evidenceSchema = z.object({
   criterionId: z.string().min(1), status: z.enum(["passed", "failed", "not_run"]), evidence: z.string().min(1).max(8000),
 }).strict();
+export const coordinatorPlanSchema = z.object({ plan: z.string().trim().min(1).max(48000) }).strict();
+export const coordinatorFinalSchema = z.object({ finalPlan: z.string().trim().min(1).max(48000), decisionNotes: z.string().trim().min(1).max(8000) }).strict();
+export const coordinatorAcceptanceSchema = z.object({ approved: z.boolean(), evidence: z.array(evidenceSchema), reason: z.string().trim().min(1).max(8000) }).strict();
+export const coordinatorResultFormats = {
+  plan: '{"plan":"The complete implementation and verification plan"}',
+  finalize: '{"finalPlan":"Final plan after considering each review","decisionNotes":"Adoption or rejection evidence, citing acceptance IDs"}',
+  accept: '{"approved":true,"evidence":[{"criterionId":"existing criterion ID","status":"passed or failed or not_run","evidence":"actual verification evidence"}],"reason":"Final acceptance or remaining work"}',
+} as const;
+export const cagePolishSchema = z.object({
+  binding: roleSchema, command: z.string(), codexHome: z.string().nullable(),
+  prompt: z.string(), result: z.string(), state: z.enum(["queued", "running", "succeeded", "failed", "needs_input", "cancelled", "unknown"]),
+  reason: z.string(), sessionId: z.string().nullable(), actualModel: z.string().nullable(),
+}).strict();
 export const eventSchema = z.object({
   kind: z.enum(["text", "session", "model", "tool", "error", "usage"]),
   text: z.string(), time: z.number(),
@@ -59,7 +86,9 @@ export const snapshotSchema = z.record(z.string(), z.string());
 export type Snapshot = z.infer<typeof snapshotSchema>;
 export const runSchema = z.object({
   id: z.string().uuid(), taskId: z.string().uuid(), stepKey: z.string().min(1).max(160),
-  role: z.enum(["executor", "reviewer", "planReviewer"]), state: z.enum(["queued", "running", "succeeded", "failed", "needs_input", "cancelled", "unknown"]),
+  role: runRoleSchema, state: z.enum(["queued", "running", "succeeded", "failed", "needs_input", "cancelled", "unknown"]),
+  coordinatorStage: coordinatorStageSchema.optional().describe("总负责人本轮的方案、定稿或验收职责"),
+  cagePolish: cagePolishSchema.optional().describe("Cage 发送前实际运行的话术润色记录，保留所用工具与结果"),
   binding: roleSchema, configRevision: z.number().int(), requestHash: z.string(),
   prompt: z.string().max(64000), afterRunId: z.string().uuid().nullable(), resumeRunId: z.string().uuid().nullable(),
   sessionId: z.string().nullable(), actualModel: z.string().nullable(), pid: z.number().int().nullable(),
@@ -70,21 +99,23 @@ export const runSchema = z.object({
 }).strict();
 export type RunRecord = z.infer<typeof runSchema>;
 export const finalizePlanInputSchema = z.object({
-  taskId: z.string().uuid().describe("主 Codex 要定稿的原任务 ID"),
+  taskId: z.string().uuid().describe("总负责人 要定稿的原任务 ID"),
   reviewRunId: z.string().uuid().describe("本任务最新且成功结束的规划互审运行 ID"),
-  finalPlan: z.string().trim().min(1).max(48000).describe("主 Codex 审查意见后形成的最终方案，交给后续执行者"),
+  finalPlan: z.string().trim().min(1).max(48000).describe("总负责人 审查意见后形成的最终方案，交给后续执行者"),
   decisionNotes: z.string().trim().min(1).max(8000).describe("对审查意见的采纳或拒绝依据；阻塞意见须逐项引用验收 ID 并给出具体解释"),
 }).strict();
 export type FinalizePlanInput = z.infer<typeof finalizePlanInputSchema>;
 export const planApprovalSchema = finalizePlanInputSchema.omit({ taskId: true }).extend({
-  finalizedAt: z.number().describe("主 Codex 定稿的 Unix 毫秒时间；同内容重试保留原时间"),
+  finalizedAt: z.number().describe("总负责人 定稿的 Unix 毫秒时间；同内容重试保留原时间"),
 }).strict();
 export const taskSchema = z.object({
   schemaVersion: z.literal(1), id: z.string().uuid(), project: projectSchema,
   state: z.enum(["active", "succeeded", "incomplete", "cancelled", "blocked"]),
   goal: z.string(), scope: z.array(z.string()), criteria: z.array(criterionSchema),
+  coordinatorRequired: z.boolean().optional().describe("创建时是否选择了独立总负责人；旧任务沿用原流程"),
   planReview: z.boolean().optional().describe("任务创建时明确选择的规划互审门禁；缺省或 false 沿用原流程"),
-  planApproval: planApprovalSchema.optional().describe("主 Codex 对最新规划互审的定稿；新互审撤销，执行开始后冻结"),
+  planReviewRoles: z.array(planningRoleSchema).min(1).max(2).optional().describe("创建任务时确认的规划审查角色；旧任务缺省时按原单人流程执行。"),
+  planApproval: planApprovalSchema.optional().describe("总负责人 对最新规划互审的定稿；新互审撤销，执行开始后冻结"),
   createdAt: z.number(), updatedAt: z.number(), limits: limitsSchema,
   baseline: snapshotSchema, runs: z.array(runSchema), evidence: z.array(evidenceSchema), reason: z.string(),
 }).strict();
@@ -102,8 +133,10 @@ export function summarizeTask(task: TaskRecord): TaskSummary {
   }) });
 }
 export const runInputSchema = z.object({
-  taskId: z.string().uuid(), stepKey: z.string().min(1).max(160), role: z.enum(["executor", "reviewer", "planReviewer"]),
+  taskId: z.string().uuid(), stepKey: z.string().min(1).max(160), role: runRoleSchema.exclude(["cageEditor"]),
+  coordinatorStage: coordinatorStageSchema.optional().describe("role=coordinator 时指定 plan、finalize 或 accept"),
   prompt: z.string().min(1).max(48000), expectedRevision: z.number().int().positive(),
+  cageBrief: z.string().trim().min(1).max(12000).optional().describe("Required for Claude Cage. Write the entire sanitized review brief in Traditional Chinese with the everyday phrasing, sentence structure, and friendly tone of a Taiwan software team handing work off to a teammate. Describe the project purpose, changes, and acceptance checks while preserving technical names and facts. Phrase requests naturally, for example「這次主要是要處理……，想請你幫忙確認……」。 Refer to acceptance criteria as C1, C2, etc. in task order. Omit the user’s location, time zone and contact details, plus host details, paths, project or account identifiers, source files, secrets and URLs. Never infer, claim or ask for the user’s location. Only this field is sent to Cage."),
   afterRunId: z.string().uuid().optional(), resumeRunId: z.string().uuid().optional(),
 }).strict();
 export type RunInput = z.infer<typeof runInputSchema>;
@@ -114,6 +147,10 @@ export interface ToolProfile {
 export const capabilitiesSchema = z.object({
   tool: toolSchema, command: z.string(), available: z.boolean(), detail: z.string(),
   models: z.array(z.object({ id: z.string(), efforts: z.array(z.string()) }).strict()),
+  /** Effective default model, when the native tool reports it. */
+  defaultModel: z.string().optional(),
+  /** Session-level CLI flags; the provider may further limit the selected model. */
+  cliEfforts: z.array(z.string()).optional(),
   reviewSupported: z.boolean(),
 }).strict();
 export type Capabilities = z.infer<typeof capabilitiesSchema>;
@@ -133,6 +170,7 @@ export interface WorkerHandle {
 export interface WorkerAdapter {
   probe(profile: ToolProfile): Promise<Capabilities>;
   start(request: WorkerRequest, emit: (event: WorkerEvent) => void): Promise<WorkerHandle>;
+  reconcile?(profile: ToolProfile, runId: string): Promise<void>;
 }
 
 /** 新配置从未启用开始；无输入；返回无固定厂商角色的草稿；不抛异常。 */

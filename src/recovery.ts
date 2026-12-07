@@ -7,9 +7,9 @@ import {
   discoverSessionIds,
   sessionReady,
   readSessionState,
+  pauseSession,
 } from "./sessions";
-import { codexHome } from "./sessions";
-import { cancelNativeCodexSessionTurn } from "./services/codexNativeSessionStatus";
+import { NativeTurnNotSent } from "./services/codexNativeSessionStatus";
 
 /** 当前工作区的持久化恢复队列；只操作官方会话，不创建替代任务。 */
 export class Recovery {
@@ -30,6 +30,10 @@ export class Recovery {
   async count(): Promise<number> {
     return (await this.store.recovery(this.workspace)).length;
   }
+  /** 检查明确尚未提交的恢复项；无输入；有 pending 返回 true；存储错误传播，sending 不自动重发。 */
+  async retryable(): Promise<boolean> {
+    return (await this.store.recovery(this.workspace)).some(item => item.phase === "pending");
+  }
   /** 捕获经官方确认的运行任务；无参数；返回本轮可恢复会话最新明确额度错误时间（毫秒），没有时 undefined；数据库/持久化失败传播。 */
   capture(): Promise<number | undefined> {
     if (!this.captureWork) {
@@ -43,16 +47,20 @@ export class Recovery {
     return this.captureWork;
   }
   /** 执行单轮有界采集，隔离不可读旧日志；无输入；返回最新可信额度错误时间或 undefined；全局索引/落盘失败传播。 */
-  private async captureOnce(): Promise<number | undefined> {
+  private async captureOnce(requiredIds?: readonly string[]): Promise<number | undefined> {
     let quotaLimitedAt: number | undefined;
     try {
-      const ids = await discoverSessionIds();
+      const ids = requiredIds ?? await discoverSessionIds();
       const results = await Promise.allSettled(
         ids.map(async (id) => ({ id, state: await readSessionState(id) })),
       );
       const states = results.flatMap((item) =>
         item.status === "fulfilled" ? [item.value] : [],
       );
+      if (requiredIds && (states.length !== ids.length || states.some(({state}) =>
+        state.outcome !== "archived" && (state.running === undefined || state.running && !state.turnId)))) {
+        throw new Error("无法核对每个原任务的运行状态，已停止切号和重载，保留原页面。");
+      }
       if (states.length < results.length) {
         this.notice("部分旧会话状态不可读，已保留其它可确认任务。");
       }
@@ -63,13 +71,15 @@ export class Recovery {
           const saved = await this.store.recovery(this.workspace);
           const merged = new Map(saved.map((item) => [item.id, item]));
           for (const { id, state } of states) {
+            const previous = merged.get(id);
             if (
               this.restoringIds.has(id) ||
-              merged.get(id)?.phase === "sending"
+              previous?.phase === "sending" && (!previous.turnId || !state.turnId || previous.turnId === state.turnId)
             ) {
               continue;
             }
-            const previous = merged.get(id);
+            // 后续官方轮次已经存在时，旧发送不会再重放；正在执行的新轮次重新捕获。
+            if (previous?.phase === "sending") {merged.delete(id);}
             if (
               previous?.pausedByHelper &&
               previous.turnId === state.turnId &&
@@ -106,34 +116,40 @@ export class Recovery {
     }
   }
   /** 切号前暂停确认过的运行轮次；无输入；持久化确由助手暂停的标记；不确定结果保留记录并抛中文 Error。 */
-  async prepareReload(): Promise<void> {
-    await this.capture();
+  async prepareReload(viewIds?: readonly string[]): Promise<void> {
+    await this.captureWork;
+    // 用刚保存的同一份页面清单核对并持久化，否则第二次探测或之前的后台采样可能漏掉窗口。
+    await this.captureOnce([...new Set(viewIds ?? await discoverSessionIds())]);
     for (const saved of await this.store.recovery(this.workspace)) {
       await withLock(this.store.directory, `resume-${saved.id}`, async () => {
         const item = (await this.store.recovery(this.workspace)).find(
           (record) => record.id === saved.id,
         );
-        if (item?.phase !== "pending") {
+        if (!item) {
           return;
         }
         const state = await readSessionState(item.id);
+        if (item.phase !== "pending") {
+          if (state.running === true) {throw new Error("原任务上次暂停或恢复的结果尚未确认，已停止本次切号和重载。");}
+          if (recoveryDecision(item, state) === "discard") {await this.remove(item.id);}
+          return;
+        }
         if (state.running === true && state.turnId) {
           const captured = { ...item, turnId: state.turnId };
           await this.replace(markSending(captured));
           let confirmed: boolean;
           try {
-            confirmed = await cancelNativeCodexSessionTurn(
-              codexHome(),
-              item.id,
-              state.turnId,
-            );
-          } catch {
+            confirmed = await pauseSession(item.id, state);
+          } catch (error) {
+            if (error instanceof NativeTurnNotSent) {await this.replace(captured);}
             throw new Error(
               "切号前暂停任务的结果尚未确认，已保留记录，请检查原任务后重试。",
             );
           }
           if (!confirmed) {
             await this.replace(captured);
+            const latest = await readSessionState(item.id);
+            if (latest.running === false && recoveryDecision(captured, latest) === "discard") {await this.remove(item.id); return;}
             throw new Error("官方未确认暂停原任务，本次重载已停止。");
           }
           await this.replace({ ...captured, pausedByHelper: true });
@@ -150,6 +166,7 @@ export class Recovery {
     }
     this.restoring = true;
     let resumed = 0;
+    let failure: string | undefined;
     try {
       const saved = await this.store.recovery(this.workspace);
       for (const original of saved) {
@@ -170,9 +187,8 @@ export class Recovery {
                 return;
               }
               if (item.phase === "sending") {
-                this.notice(
-                  "有一项恢复的发送结果尚未确认，已保留记录，请查看原任务。",
-                );
+                failure = "有一项恢复的发送结果尚未确认，已保留记录，请查看原任务。";
+                this.notice(failure);
                 return;
               }
               await sessionReady(item.id);
@@ -183,19 +199,25 @@ export class Recovery {
                 return;
               }
               if (decision !== "continue") {
-                this.notice("原任务状态尚未确认，恢复记录已保留。");
+                failure = "原任务状态尚未确认，恢复记录已保留。";
+                this.notice(failure);
                 return;
               }
               item = markSending(item);
               const selected = item;
               await this.replace(selected);
               let acceptedTurn: string | undefined;
-              const started = await continueSession(item.id, state, (turn) => {
-                acceptedTurn = turn;
-              });
+              let started: boolean;
+              try {
+                started = await continueSession(item.id, state, (turn) => {acceptedTurn = turn;});
+              } catch (error) {
+                if (error instanceof NativeTurnNotSent) {await this.replace({...selected, phase: "pending"});}
+                throw error;
+              }
               if (!started) {
                 await this.replace({ ...selected, phase: "pending" });
-                this.notice("未找到原任务的官方运行窗口，恢复记录已保留。");
+                failure = "未找到原任务的官方运行窗口，恢复记录已保留。";
+                this.notice(failure);
                 return;
               }
               if (!acceptedTurn) {
@@ -207,9 +229,8 @@ export class Recovery {
             },
           );
         } catch {
-          this.notice(
-            "一项任务恢复未确认，请查看原会话；记录已保留，不会重复发送。",
-          );
+          failure = "一项任务恢复尚未确认，记录已保留；未提交的任务会在窗口就绪后自动继续。";
+          this.notice(failure);
         } finally {
           this.restoringIds.delete(original.id);
         }
@@ -217,6 +238,7 @@ export class Recovery {
       if (resumed) {
         this.notice(`已继续 ${resumed} 个原任务。`);
       }
+      if (failure) {throw new Error(failure);}
       return resumed;
     } finally {
       this.restoring = false;

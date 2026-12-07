@@ -1,34 +1,69 @@
 import * as vscode from "vscode";
-import { readdir } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { atomicJson, readJson, withLock } from "./coordination";
-import { bridgeViews, sidebarSession } from "./bridge";
-import { codexHome, openSession, readSessionState } from "./sessions";
-import { startNativeCodexSessionTurn } from "./services/codexNativeSessionStatus";
+import { bridgeViews, sidebarSession, windowSessionRunning } from "./bridge";
+import { codexHome, openSession, readSessionState, sessionTitle } from "./sessions";
+import { NativeTurnNotSent, readNativeCodexSessionRunning, startNativeCodexSessionTurn } from "./services/codexNativeSessionStatus";
 import { ContextJournal } from "./contextJournal";
-import { ContextHandoff, goalAllowsHandoff, handoffRecordSchema, handoffSummarySchema, retainUserMessages, sessionIdSchema, type HandoffRecord, type HandoffSettings, type HandoffSnapshot } from "./contextHandoff";
+import { ContextHandoff, goalAllowsHandoff, handoffRecordSchema, handoffSummarySchema, handoffTitle, nextHandoffTitle, retainUserMessages, sessionIdSchema, type HandoffRecord, type HandoffSettings, type HandoffSnapshot } from "./contextHandoff";
 import { record } from "./models";
 import { normalizeNativePath } from "./utils/nativePaths";
 
-/** 把原设置明确传给新轮次；输入会话、正文及设置；返回官方接受的 turn ID；身份、运行状态或结果未知时抛 Error，不重发。 */
-async function startTurn(id: string, prompt: string, settings: HandoffSettings, summary: boolean, expectedTurnId?: string): Promise<string> {
-  const state = await readSessionState(id);
+/** 优先从本窗口读取与数据库日志一致的状态，旧版本继续使用原生通道。 */
+async function handoffState(id: string) {
+  let windowOwner = false;
+  const state = await readSessionState(id, async (home, thread, file) => {
+    const running = await windowSessionRunning(thread, file);
+    windowOwner = running !== undefined;
+    return running ?? await readNativeCodexSessionRunning(home, thread);
+  });
+  return { ...state, windowOwner };
+}
+
+/** 发送交接轮次；输入会话、正文、原设置及摘要的预期工作轮次；官方接受时返回 ID，摘要未提交时返回 undefined；未知结果抛错。 */
+async function startTurn(id: string, prompt: string, settings: HandoffSettings, summary: false): Promise<string>;
+async function startTurn(id: string, prompt: string, settings: HandoffSettings, summary: true, expectedTurnId: string): Promise<string | undefined>;
+async function startTurn(id: string, prompt: string, settings: HandoffSettings, summary: boolean, expectedTurnId?: string): Promise<string | undefined> {
+  const state = await handoffState(id).catch((error: unknown) => {
+    if (summary) {return undefined;}
+    throw error;
+  });
+  if (!state) {return undefined;}
+  if (!summary) {
+    if (state.running === true || state.turnId || state.outcome === "archived" || !goalAllowsHandoff(state.goalStatus)) {throw new Error("新对话已开始其他轮次，未重复发送。");}
+    const result = record(await vscode.commands.executeCommand<unknown>("codexAccountHelper.bridge", { action: "start-context-turn", id, text: prompt }));
+    const turn = record(result?.["turn"]);
+    if (typeof turn?.["id"] !== "string" || !turn["id"].trim()) {throw new Error("官方未确认新对话首轮，停止自动重试。");}
+    return turn["id"];
+  }
   if (state.running !== false || !goalAllowsHandoff(state.goalStatus) ||
-    (summary ? state.outcome !== "completed" || state.turnId !== expectedTurnId : Boolean(state.turnId) || state.outcome === "archived")) {throw new Error("会话运行状态已变化，未继续自动交接。");}
+    state.outcome !== "completed" || state.turnId !== expectedTurnId) {return undefined;}
+  if (state.windowOwner) {
+    const result = record(await vscode.commands.executeCommand<unknown>("codexAccountHelper.bridge", { action: "start-context-summary", id, expectedTurnId, rolloutPath: state.rolloutPath }));
+    if (result?.["notSent"] === true) {return undefined;}
+    const turn = record(result?.["turn"]);
+    if (typeof turn?.["id"] !== "string" || !turn["id"].trim()) {throw new Error("官方未确认交接摘要，停止自动重试。");}
+    return turn["id"];
+  }
   let turnId: string | undefined;
   const started = await startNativeCodexSessionTurn(codexHome(), id, {
     threadId: id, input: [{ type: "text", text: prompt, text_elements: [] }],
     cwd: settings.cwd, model: settings.model, effort: settings.effort,
-    approvalPolicy: settings.approvalPolicy, sandboxPolicy: settings.sandboxPolicy,
+    approvalPolicy: settings.approvalPolicy, ...(settings.permissions ? {} : { sandboxPolicy: settings.sandboxPolicy }),
     disabledPluginIds: settings.disabledPluginIds,
     ...(settings.approvalsReviewer ? { approvalsReviewer: settings.approvalsReviewer } : {}),
     ...(settings.summary !== undefined ? { summary: settings.summary } : {}),
     ...(settings.serviceTier ? { serviceTier: settings.serviceTier } : {}),
-    ...(summary ? { outputSchema: z.toJSONSchema(handoffSummarySchema) } : {}),
-  }, undefined, accepted => { turnId = accepted; });
-  if (!started || !turnId) {throw new Error("官方未确认交接轮次，停止自动重试。");}
+    outputSchema: z.toJSONSchema(handoffSummarySchema),
+  }, undefined, accepted => { turnId = accepted; }).catch((error: unknown) => {
+    if (error instanceof NativeTurnNotSent) {return false;}
+    throw error;
+  });
+  if (!started) {return undefined;}
+  if (!turnId) {throw new Error("官方未确认交接轮次，停止自动重试。");}
   return turnId;
 }
 
@@ -47,12 +82,11 @@ export class ContextHandoffRuntime {
     this.engine = new ContextHandoff({
       allowed: () => this.canRun(),
       load: id => this.load(id),
-      save: async row => {
-        await atomicJson(this.file(row.id), handoffRecordSchema.parse(row));
-        if (row.targetId) {this.targetSources.set(row.targetId, row.id);}
-      },
+      legacyCancelledAt: async id => (await stat(this.file(id))).mtimeMs,
+      save: row => this.save(row),
       snapshot: (id, cutoff) => this.snapshot(id, cutoff),
       startSummary: (id, prompt, settings, expectedTurnId) => startTurn(id, prompt, settings, true, expectedTurnId),
+      prepareCreation: (row, title) => this.prepareCreation(row, title),
       create: settings => this.create(settings),
       open: (source, target) => this.open(source, target),
       startContinuation: (id, prompt, settings) => startTurn(id, prompt, settings, false),
@@ -73,16 +107,43 @@ export class ContextHandoffRuntime {
     return row;
   }
 
+  /** 输入已核对的交接记录；原子保存并更新目标映射；完成后返回 void；文件错误传播。 */
+  private async save(row: HandoffRecord): Promise<void> {
+    await atomicJson(this.file(row.id), handoffRecordSchema.parse(row));
+    if (row.targetId) {this.targetSources.set(row.targetId, row.id);}
+  }
+
+  /** 输入待创建的记录和基础标题；跨窗口分配并保存序号，返回保存的记录；锁和文件错误传播。 */
+  private prepareCreation(row: HandoffRecord, title: string): Promise<HandoffRecord> {
+    return withLock(this.directory, "context-titles", async () => {
+      const targetTitle = await nextHandoffTitle(title, this.records());
+      const creating: HandoffRecord = { ...row, phase: "creating", targetTitle };
+      await this.save(creating);
+      return creating;
+    });
+  }
+
+  /** 遍历已保存的交接记录；无输入；缺失目录返回空迭代，其他读取或校验错误传播。 */
+  private async *records(): AsyncGenerator<HandoffRecord> {
+    const files = await readdir(this.directory).catch((error: NodeJS.ErrnoException) => {if (error.code === "ENOENT") {return [];} throw error;});
+    for (const name of files) {
+      const parsed = sessionIdSchema.safeParse(name.replace(/\.json$/, ""));
+      if (!name.endsWith(".json") || !parsed.success) {continue;}
+      const row = await this.load(parsed.data);
+      if (row) {yield row;}
+    }
+  }
+
   /** 合并增量日志和原生状态；输入明确 ID；返回完整状态；未知身份/目录/日志错误传播。 */
   private async snapshot(id: string, cutoff?: number): Promise<HandoffSnapshot> {
-    const before = await readSessionState(id);
+    const before = await handoffState(id);
     if (!before.rolloutPath || !before.cwd) {throw new Error("无法核对原会话日志与目录，未自动交接。");}
     const log = await this.journal.read(before.rolloutPath, cutoff);
     const source = this.targetSources.get(id);
     const inherited = source ? (await this.load(source))?.recentUserMessages ?? [] : [];
-    const after = await readSessionState(id);
+    const after = await handoffState(id);
     if (after.rolloutPath !== before.rolloutPath || after.cwd !== before.cwd) {throw new Error("原会话身份或目录已变化，未交接。");}
-    return { ...log, id, logPath: before.rolloutPath, cwd: before.cwd, turnId: log.turnId,
+    return { ...log, id, title: await sessionTitle(id), logPath: before.rolloutPath, cwd: before.cwd, turnId: log.turnId,
       outcome: after.outcome, running: after.running, goalStatus: after.goalStatus,
       recentUserMessages: retainUserMessages([...inherited, ...log.recentUserMessages]),
       caughtUp: log.caughtUp && log.turnId === after.turnId };
@@ -99,18 +160,35 @@ export class ContextHandoffRuntime {
       (settings.approvalsReviewer && response?.["approvalsReviewer"] !== settings.approvalsReviewer)) {
       throw new Error("官方新会话设置与原会话不一致，停止自动接续。");
     }
+    if (settings.permissions) {
+      const profile = record(response["activePermissionProfile"]);
+      const roots = response["runtimeWorkspaceRoots"];
+      if (profile?.["id"] !== settings.permissions || profile["extends"] != null ||
+        !Array.isArray(roots) || roots.length !== 1 || typeof roots[0] !== "string" ||
+        resolve(normalizeNativePath(roots[0])).toLowerCase() !== resolve(normalizeNativePath(settings.cwd)).toLowerCase() ||
+        !isDeepStrictEqual(response["sandbox"], settings.sandboxPolicy)) {
+        throw new Error("新会话未确认原工作区权限，未发送续接。");
+      }
+    }
     return sessionIdSchema.parse(thread?.["id"]);
   }
 
-  /** 保持原页面位置打开新会话；输入原/新 ID；无返回；页面身份或就绪检查失败抛 Error。 */
+  /** 命名并激活新会话后关闭旧标签；输入原/新 ID；无返回；新页面未就绪时保留旧标签并抛 Error。 */
   private async open(source: string, target: string): Promise<void> {
+    const row = await this.load(source);
+    if (row?.targetId !== target || !row.targetTurnId || row.phase !== "sent") {throw new Error("新会话首轮尚未确认，保留原标签。");}
+    const title = row.targetTitle ?? handoffTitle(await sessionTitle(source) ?? `原对话 ${source.slice(0, 8)}`);
+    if (await sessionTitle(target) !== title) {
+      await vscode.commands.executeCommand("codexAccountHelper.bridge", { action: "rename-context-thread", id: target, title });
+    }
     const views = await bridgeViews();
     const existing = views.find(view => view.path === `/local/${target}`);
-    if (existing?.composerReady) {return;}
-    const origin = views.find(view => view.path === `/local/${source}` && view.active) ?? views.find(view => view.path === `/local/${source}`);
+    const origin = existing ?? views.find(view => view.path === `/local/${source}` && view.active) ?? views.find(view => view.path === `/local/${source}`);
     if (!origin) {throw new Error("无法确认原会话所在窗口，未切换页面。");}
     if (origin.surface === "sidebar") {await sidebarSession(target);}
     else {await openSession(target, { column: origin.column });}
+    const switched = record(await vscode.commands.executeCommand<unknown>("codexAccountHelper.bridge", { action: "complete-context-handoff", source, target }));
+    if (switched?.["activeTarget"] !== true || switched["sourceClosed"] !== true) {throw new Error("新会话尚未完成页面切换，保留交接记录。");}
   }
 
   /** 核对已打开的明确 ID 并处理对应记录；无输入；无返回；单会话错误显示后保留记录。 */
@@ -130,12 +208,8 @@ export class ContextHandoffRuntime {
     }));
     if (!ids.size || !this.canRun()) {return;}
     // 其它窗口也会创建目标；每轮从已有记录更新映射，避免把过期缓存当成没有前序用户要求。
-    const files = await readdir(this.directory).catch((error: NodeJS.ErrnoException) => {if (error.code === "ENOENT") {return [];} throw error;});
-    for (const name of files) {
-      const parsed = sessionIdSchema.safeParse(name.replace(/\.json$/, ""));
-      if (!name.endsWith(".json") || !parsed.success) {continue;}
-      const row = await this.load(parsed.data);
-      if (row?.targetId) {this.targetSources.set(row.targetId, row.id);}
+    for await (const row of this.records()) {
+      if (row.targetId) {this.targetSources.set(row.targetId, row.id);}
     }
     // 已完成交接的 target 也独立监测下一次压缩；映射只用于恢复原交接，不能永久替代它。
     const sources = new Set([...ids].flatMap(id => {

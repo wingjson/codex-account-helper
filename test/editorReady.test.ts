@@ -46,6 +46,7 @@ vi.mock("vscode", () => ({
   },
 }));
 vi.mock("../src/bridge", () => ({
+  waitForWindowSessionReady: async () => state.loaded,
   bridgeViews: async () =>
     state.loaded
       ? [

@@ -1,15 +1,16 @@
-# Codex Account Helper
+# AI Account Helper
 
 [简体中文](README.md) · [Download](https://github.com/wingjson/codex-account-helper/releases) · [MIT license](LICENSE.txt)
 
-A local VS Code extension for Windows with Codex account switching, task recovery, new-conversation handoffs after compaction, and per-project agent collaboration led by the current Codex session. A single account works too; automatic rotation requires at least two available accounts.
+A local VS Code extension for Windows with Codex account switching, task recovery, new-conversation handoffs after compaction, and per-project collaboration with a selectable coordinator. A single account works too; automatic rotation requires at least two available accounts.
 
 ## Features
 
 - **Accounts and quota**: import local `auth.json` files, query official quota, reorder accounts, and select the next available account when a threshold is reached.
 - **Task recovery**: save identified conversations and running tasks before switching, then restore sidebar and editor positions after reloading. Completed, stopped and uncertain submissions retain their distinct handling to avoid duplicate execution.
-- **Context handoffs**: after the first newly observed compaction, wait for the current turn to finish, generate a bounded summary, and open a fresh conversation in the original location. Keep the old chat, recent user quotes, model, reasoning effort and permissions.
-- **Project collaboration**: configure an executor, planning peer and code reviewer using local Codex, Claude, Grok or Antigravity tools. The current Codex session owns planning and final acceptance.
+- **Context handoffs**: after compaction, wait for the current turn to finish, generate a bounded summary, activate a fresh conversation in the original location and close the old tab. History remains available. The new name is `date 续接 · original conversation name`. Previously compacted chats also qualify when observed working again; merely viewing history does not trigger a handoff. Keep recent user quotes, model, reasoning effort and permissions that can be inherited exactly.
+- **Project collaboration**: choose a coordinator, executor, planning peers and code reviewers. Codex, Claude Code, Grok, Antigravity and Claude Cage can coordinate planning and final acceptance. An empty coordinator uses the current conversation.
+- **Cage wording**: before every Cage request, the selected Codex or Antigravity model rewrites the sanitized brief into natural Taiwan Traditional Chinese. The host checks privacy again before sending. User-facing findings use Simplified Chinese. An empty wording-editor selection defaults to Codex.
 - **Reset credits**: inspect official reset credits, confirm manual use, or separately enable automatic use near expiration.
 
 Accounts, recovery records and project settings stay on the local machine. The public build inherits your environment and proxy settings; it does not inject developer-specific launchers, proxies or preload scripts.
@@ -21,21 +22,24 @@ Accounts, recovery records and project settings stay on the local machine. The p
 3. Choose **Install from VSIX** in VS Code, or run:
 
    ```powershell
-   code --install-extension .\codex-account-helper-1.5.9-pre.38.vsix
+   code --install-extension .\codex-account-helper.vsix
    ```
 
 4. Run **Developer: Reload Window**.
-5. Open the account manager from the Command Palette: **Codex 账号助手：打开账号管理**. Import accounts and refresh quota.
+5. Open the account manager from the Command Palette: **AI账号助手：打开账号管理**. Import accounts and refresh quota.
 6. Open **配置轻量协作** to select local tools and save project roles.
 
 The default rotation thresholds are 5% remaining in the five-hour window and 0% in the weekly window. The current account is checked every 60 seconds; an explicit quota interruption triggers an earlier query. Configure automatic handoffs, recovery and polling under `codexAccountHelper` settings.
 
 A compaction handoff adds one model call for its summary. It waits for the current turn to finish instead of interrupting work as soon as compaction occurs.
 
+The first turn is accepted before naming and activating the new page, then the old tab closes. A handoff succeeds only after the page switch is confirmed. Failed page operations retry without resending the task. A new work turn during summarization keeps the handoff pending and refreshes the summary with the latest progress. Uncertain sends are never replayed, and permissions that cannot be inherited exactly leave the original chat in place.
+
 ## Supported environment
 
 - Windows x64; VS Code 1.101+; Node.js 22.13+ for collaboration and development.
-- The exact page adapter targets official Codex extension **26.1111.21308**. Version and file hashes are checked; unknown versions do not receive guessed patches.
+- After official Codex updates, the helper checks sidebar registration, webview messaging, and routing. A compatible adapter takes effect after the normal VS Code window reload. If an integration point cannot be verified, the helper reports the failure and preserves the current login and pages.
+- If the native history control on the new chat page cannot be recognized, the editor title bar offers a history button for recent local conversations in the current workspace.
 - Local CLIs retain their existing installation and authentication. Tool paths can be selected in the collaboration panel.
 - Windows sharing a VS Code profile and Codex home share the local account login. Each window keeps its own page recovery records.
 - Third-party CLIs, official extension binaries, credentials and conversation history are not included.

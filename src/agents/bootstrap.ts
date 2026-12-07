@@ -19,7 +19,7 @@ export function createAgents(context: vscode.ExtensionContext): { client: AgentC
     selectedRoot: context.workspaceState.get<string>("teamProject", ""),
     onSelect: async root => { await context.workspaceState.update("teamProject", root); },
     templatePath: join(context.extensionUri.fsPath, "media", "codex-team", "SKILL.md"),
-    paths: () => discoverPaths(vscode.extensions.getExtension("openai.chatgpt")?.extensionPath, vscode.extensions.getExtension("anthropic.claude-code")?.extensionPath, vscode.workspace.getConfiguration("codexAccountHelper").get<string>("nodeExecutable", "")),
+    paths: () => discoverPaths(vscode.extensions.getExtension("openai.chatgpt")?.extensionPath, vscode.extensions.getExtension("anthropic.claude-code")?.extensionPath, vscode.workspace.getConfiguration("codexAccountHelper").get<string>("nodeExecutable", ""), vscode.workspace.getConfiguration("codexAccountHelper").get<string>("cageExecutable", "")),
     register: async (paths, root) => {
       if (!paths.codex || !paths.node) {throw new Error("接入官方 Codex 需要本机 Codex 与原生 Node 22.13+。");}
       return registerTeamMcp(paths.codex, paths.node, join(context.extensionUri.fsPath, "out", "agent-mcp.cjs"), directory, root);

@@ -8,6 +8,7 @@ export interface ToolPaths {
   /** 原生 Node 22.13+，与 Electron 扩展宿主分开。 */ node: string | null;
   /** 当前安装工具的原生入口，缺失时为空。 */ codex: string | null; claude: string | null; grok: string | null;
   /** Antigravity 插件下载或 PATH 中的原生 CLI，缺失时为空。 */ antigravity: string | null;
+  "claude-cage"?: string | null;
 }
 /** 选择存在的可执行文件；输入有序候选；返回路径或空值；不启动、不安装任何程序。 */
 async function first(paths: string[]): Promise<string | null> {
@@ -34,7 +35,7 @@ export async function resolveCodexCommand(command: string, detected?: string | n
   return current;
 }
 /** 探测本机原生工具路径；输入已安装扩展目录与可选显式 Node；返回路径；显式 Node 无效时抛 Error，不换入口。 */
-export async function discoverPaths(official?: string, claude?: string, configuredNode?: string): Promise<ToolPaths> {
+export async function discoverPaths(official?: string, claude?: string, configuredNode?: string, configuredCage?: string): Promise<ToolPaths> {
   const path = (process.env["PATH"] ?? "").split(delimiter).filter(Boolean);
   let requested = configuredNode?.trim();
   if (requested === "") { requested = undefined; }
@@ -50,6 +51,11 @@ export async function discoverPaths(official?: string, claude?: string, configur
       ...(node ? [join(dirname(node), "node_modules", "@openai", "codex", "node_modules", "@openai", "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc", "codex", "codex.exe")] : []),
     ]),
     claude: await first([...(claude ? [join(claude, "resources", "native-binary", "claude.exe")] : []), ...path.map(part => join(part, "claude.exe"))]),
+    "claude-cage": await first(process.platform === "win32" ? [
+      ...(configuredCage?.trim() ? [configuredCage.trim()] : []),
+      ...(process.env["LOCALAPPDATA"] ? [join(process.env["LOCALAPPDATA"], "Programs", "Cage", "resources", "cage.exe")] : []),
+      ...path.map(part => join(part, "cage.exe")),
+    ] : []),
     grok: await first([join(homedir(), ".grok", "bin", "grok.exe"), ...path.map(part => join(part, "grok.exe"))]),
     antigravity: await first([join(homedir(), ".gemini", "bin", process.platform === "win32" ? "agy.exe" : "agy"), ...path.map(part => join(part, process.platform === "win32" ? "agy.exe" : "agy"))]),
   };

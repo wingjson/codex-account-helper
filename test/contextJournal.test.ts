@@ -19,6 +19,48 @@ it("reads completed compactions and preserves settings including thinking disabl
   const read = await s.reader.read(s.file);
   expect(read).toMatchObject({ caughtUp: true, compaction: 1, compactionTurnId: "turn-one", settings: { model: "model-x", effort: "none", modelProvider: "provider-x", sandboxPolicy: { type: "workspaceWrite", writableRoots: ["E:/project", "E:/data"], networkAccess: false, excludeTmpdirEnvVar: true } } });
 });
+it("reads current UserMessage items through the original quote capture path and keeps their source lines", async () => {
+  const text = "最新纠正：沿用已有认证\nCookie: sid=fixture-secret";
+  const s = await setup(line("turn_context", context)
+    + line("event_msg", { type: "user_message", message: "原有要求" })
+    + line("event_msg", { type: "item_completed", thread_id: "fixture-thread", turn_id: "turn-one", item: {
+      type: "UserMessage", id: "fixture-user-item", content: [{ type: "text", text: "最新纠正：沿用已有认证", text_elements: [] }, { type: "text", text: "Cookie: sid=fixture-secret", text_elements: [] }],
+    } }));
+  const read = await s.reader.read(s.file);
+  expect(read.lastUserMessage).toBe(text);
+  expect(read.recentUserMessages).toEqual([
+    { logPath: s.file, sourceLine: 2, text: "原有要求" },
+    { logPath: s.file, sourceLine: 3, text: "最新纠正：沿用已有认证\nCookie: [已隐藏]" },
+  ]);
+  await appendFile(s.file, line("event_msg", { type: "item_completed", thread_id: "fixture-thread", turn_id: "turn-one", item: {
+    type: "UserMessage", id: "fixture-summary-item", content: [{ type: "text", text: summaryPrompt, text_elements: [] }],
+  } }));
+  const summarized = await s.reader.read(s.file);
+  expect(summarized.lastUserMessage).toBe(summaryPrompt);
+  expect(summarized.recentUserMessages).toEqual(read.recentUserMessages);
+});
+it.each([
+  { name: "empty", content: [] },
+  { name: "image only", content: [{ type: "image", image_url: "fixture-image" }] },
+  { name: "summary text with image", content: [{ type: "text", text: summaryPrompt }, { type: "image", image_url: "fixture-image" }] },
+  { name: "missing content", content: undefined },
+])("invalidates an old summary marker when a non-text or empty UserMessage arrives: $name", async ({ content }) => {
+  const s = await setup(line("turn_context", context) + line("event_msg", { type: "user_message", message: summaryPrompt }));
+  expect((await s.reader.read(s.file)).lastUserMessage).toBe(summaryPrompt);
+  await appendFile(s.file, line("event_msg", { type: "item_completed", item: { type: "UserMessage", id: "fixture-steering", content } }));
+  const read = await s.reader.read(s.file);
+  expect(read.lastUserMessage).not.toBe(summaryPrompt);
+  expect(read.recentUserMessages).toEqual([]);
+});
+it("does not treat AgentMessage items or response-item message envelopes as current user events", async () => {
+  const s = await setup(line("turn_context", context) + line("event_msg", { type: "user_message", message: "真实用户要求" })
+    + line("event_msg", { type: "item_completed", item: { type: "AgentMessage", content: [{ type: "text", text: "助手建议" }] } })
+    + line("response_item", { role: "assistant", content: [{ type: "output_text", text: "助手输出" }] })
+    + line("response_item", { role: "user", content: [{ type: "input_text", text: "重复的消息封套或机器上下文" }] }));
+  const read = await s.reader.read(s.file);
+  expect(read.lastUserMessage).toBe("真实用户要求");
+  expect(read.recentUserMessages).toEqual([{ logPath: s.file, sourceLine: 2, text: "真实用户要求" }]);
+});
 it("holds incomplete UTF-8 lines and resumes without counting a compaction twice", async () => {
   const s = await setup(line("turn_context", context));
   await s.reader.read(s.file);
@@ -40,6 +82,22 @@ it("refuses unrepresentable named permissions instead of broadening them", async
   const s = await setup(line("turn_context", { ...context, permission_profile: { type: "named", name: "limited" } }));
   expect((await s.reader.read(s.file)).settings).toBeUndefined();
 });
+it("keeps the built-in managed workspace and refuses changes to protected paths or network", async () => {
+  const s = await setup("");
+  const special = (kind: string, access: string) => ({ path: { type: "special", value: { kind } }, access });
+  const entries = [special("root", "read"), { path: { type: "path", path: s.home }, access: "write" }, special("slash_tmp", "write"), special("tmpdir", "write"),
+    ...[".git", ".agents", ".codex", ".aws"].map(name => ({ path: { type: "path", path: join(s.home, name) }, access: "read", missing_path_behavior: "skip" }))];
+  const profile = { type: "managed", network: "restricted", file_system: { type: "restricted", entries } };
+  const turn = { ...context, cwd: s.home, active_permission_profile: { id: ":workspace" }, permission_profile: profile,
+    file_system_sandbox_policy: { kind: "restricted", entries }, sandbox_policy: { type: "workspace-write", network_access: false, exclude_tmpdir_env_var: false, exclude_slash_tmp: false } };
+  await appendFile(s.file, line("turn_context", turn));
+  expect((await s.reader.read(s.file)).settings).toMatchObject({ permissions: ":workspace", sandboxPolicy: { type: "workspaceWrite", writableRoots: [], networkAccess: false } });
+  for (const overrides of [{ active_permission_profile: { id: "custom" } }, { permission_profile: { ...profile, network: "enabled" } },
+    { file_system_sandbox_policy: { kind: "restricted", entries: entries.slice(0, -1) } }, { sandbox_policy: { ...turn.sandbox_policy, writable_roots: [s.home] } }]) {
+    await appendFile(s.file, line("turn_context", { ...turn, ...overrides }));
+    expect((await s.reader.read(s.file)).settings).toBeUndefined();
+  }
+});
 it("does not turn an original planning-only conversation into execution mode", async () => {
   const s = await setup(line("turn_context", { ...context, collaboration_mode: { mode: "plan", settings: { model: "model-x", reasoning_effort: "none", developer_instructions: null } } }));
   expect((await s.reader.read(s.file)).settings).toBeUndefined();
@@ -58,6 +116,33 @@ it("keeps a corrupt journal rejected on every tick instead of skipping remaining
 it("rejects an oversized complete line when its newline arrives in a later chunk", async () => {
   const s = await setup(line("turn_context", context) + line("event_msg", { type: "user_message", message: "x".repeat(17 * 1024 * 1024) }));
   await expect((async () => { for (let i = 0; i < 10; i++) {await s.reader.read(s.file);} })()).rejects.toThrow(/单行/);
+  await expect(s.reader.read(s.file)).rejects.toThrow(/核对/);
+});
+
+it("counts a large compaction only after its newline and preserves the following completed turn", async () => {
+  const s = await setup(line("turn_context", context));
+  const initial = await s.reader.read(s.file);
+  const timestamp = "2026-12-03T05:25:27.366Z";
+  const compacted = JSON.stringify({ timestamp, type: "compacted", payload: {
+    replacement_history: [{ type: "message", text: "图".repeat(6 * 1024 * 1024) }],
+  } });
+  await appendFile(s.file, compacted);
+  for (let i = 0; i < 11; i++) {
+    expect(await s.reader.read(s.file, initial.cutoff)).toMatchObject({ caughtUp: false, compaction: 0 });
+  }
+  await appendFile(s.file, "\n" + line("event_msg", { type: "task_complete", turn_id: context.turn_id, last_agent_message: "已完成" }));
+  for (let i = 0; i < 2; i++) {
+    expect(await s.reader.read(s.file, initial.cutoff)).toMatchObject({
+      caughtUp: true, compaction: 1, historicalCompaction: 0, compactionTurnId: context.turn_id,
+      compactionAt: Date.parse(timestamp), message: "已完成",
+    });
+  }
+});
+
+it("rejects a corrupt oversized compaction without advancing to the next event", async () => {
+  const compacted = JSON.stringify({ type: "compacted", payload: { message: "x".repeat(17 * 1024 * 1024) } });
+  const s = await setup(compacted.slice(0, -2) + "!}\n" + line("event_msg", { type: "task_complete" }));
+  await expect((async () => { for (let i = 0; i < 10; i++) {await s.reader.read(s.file);} })()).rejects.toThrow(/核对/);
   await expect(s.reader.read(s.file)).rejects.toThrow(/核对/);
 });
 

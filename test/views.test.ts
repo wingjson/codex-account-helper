@@ -351,3 +351,19 @@ it("重载恢复先批量释放旧 Codex 页面，恢复分栏布局后再打开
   ports.tabs = [];
   ports.open.mockReset();
 });
+
+it("页面加载失败后自动重试沿用已重建的页面，不反复关闭用户正在查看的标签", async () => {
+  ports.close.mockClear();
+  ports.tabs = [{tabs: [{input: {viewType: "chatgpt.conversationEditor"}}]}];
+  ports.command.mockResolvedValue({orientation: 0, groups: [{}]});
+  ports.open.mockRejectedValueOnce(new Error("page still loading")).mockResolvedValue(undefined);
+  let state: ViewSnapshot = {pending: true, items: [{surface: "editor", id: "source", column: 1, active: true}]};
+  const views = new WindowViews({views: async () => state, saveViews: async (_key, value) => {state = value;}}, "retry-window");
+  try {
+    await expect(views.restore()).rejects.toThrow(/未打开/);
+    expect(state.pending).toBe(true);
+    expect(await views.restore()).toBe(1);
+    expect(state.pending).toBe(false);
+    expect(ports.close).toHaveBeenCalledTimes(1);
+  } finally {ports.tabs = []; ports.open.mockReset(); ports.command.mockReset();}
+});

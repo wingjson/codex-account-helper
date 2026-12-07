@@ -3,21 +3,25 @@ import { createRequire } from "node:module";
 import { readdir, open, realpath } from "node:fs/promises";
 import { join, relative, isAbsolute, sep, resolve } from "node:path";
 import { homedir } from "node:os";
+import { normalizeNativePath } from "./utils/nativePaths";
 import { waitWithin } from "./utils/concurrency";
-import { bridgeViews } from "./bridge";
+import { bridgeViews, windowRecoveryState, waitForWindowSessionReady } from "./bridge";
 import { record, type SessionState } from "./models";
 import { transcriptState } from "./transcript";
 import {
   readNativeCodexSessionRunning,
   startNativeCodexSessionTurn,
-  waitForNativeCodexSessionReady,
+  cancelNativeCodexSessionTurn,
+  NativeTurnNotSent,
 } from "./services/codexNativeSessionStatus";
+import { recoveryPrompt } from "../media/official-bridge.cjs";
 
 const SESSION = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 interface Database {
   prepare(sql: string): {
     get(...params: string[]): unknown;
     all(...params: string[]): unknown[];
+    iterate(...params: string[]): Iterable<unknown>;
   };
   close(): void;
 }
@@ -75,7 +79,10 @@ export async function recentSessions(): Promise<
   { id: string; title: string }[]
 > {
   const home = codexHome();
-  const names = (await readdir(home))
+  const names = (await readdir(home).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") {return [];}
+    throw error;
+  }))
     .filter((name) => /^state_[0-9]+\.sqlite$/.test(name))
     .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
   if (!names[0]) {
@@ -83,39 +90,22 @@ export async function recentSessions(): Promise<
   }
   const db = new sqlite.DatabaseSync(join(home, names[0]), { readOnly: true });
   try {
-    const roots = (vscode.workspace.workspaceFolders ?? []).map((folder) =>
-      resolve(folder.uri.fsPath).toLowerCase(),
-    );
-    return db
-      .prepare(
-        "SELECT id, cwd, title FROM threads WHERE archived = 0 ORDER BY updated_at DESC LIMIT 40",
-      )
-      .all()
-      .flatMap((value) => {
-        const row = record(value);
-        const id = row?.["id"];
-        const cwd = row?.["cwd"];
-        const title = row?.["title"];
-        if (
-          typeof id !== "string" ||
-          !SESSION.test(id) ||
-          typeof cwd !== "string"
-        ) {
-          return [];
-        }
-        const normalized = resolve(cwd).toLowerCase();
-        return !roots.length ||
-          roots.some(
-            (root) => normalized === root || normalized.startsWith(root + sep),
-          )
-          ? [
-              {
-                id,
-                title: typeof title === "string" && title.trim() ? title : id,
-              },
-            ]
-          : [];
-      });
+    const roots = (vscode.workspace.workspaceFolders ?? []).map(folder => resolve(normalizeNativePath(folder.uri.fsPath)));
+    const rows = db.prepare("SELECT id, cwd, title FROM threads WHERE archived = 0 ORDER BY updated_at DESC").iterate();
+    const choices: { id: string; title: string }[] = [];
+    for (const value of rows) {
+      const row = record(value);
+      const id = row?.["id"], cwd = row?.["cwd"], title = row?.["title"];
+      if (typeof id !== "string" || !SESSION.test(id) || typeof cwd !== "string") {continue;}
+      const directory = resolve(normalizeNativePath(cwd));
+      if (roots.length && !roots.some(root => {
+        const child = relative(root, directory);
+        return child !== ".." && !child.startsWith(".." + sep) && !isAbsolute(child);
+      })) {continue;}
+      choices.push({ id, title: typeof title === "string" && title.trim() ? title : id });
+      if (choices.length === 40) {break;}
+    }
+    return choices;
   } finally {
     db.close();
   }
@@ -141,6 +131,14 @@ async function query(
   } finally {
     db.close();
   }
+}
+
+/** 读取精确会话的历史标题；输入官方 UUID；返回非空标题，记录缺失时为 undefined；ID 或数据库错误传播。 */
+export async function sessionTitle(id: string): Promise<string | undefined> {
+  if (!SESSION.test(id)) {throw new Error("会话标识无效。");}
+  const row = await query(codexHome(), "state", "SELECT COALESCE(NULLIF(TRIM(name), ''), title) AS title FROM threads WHERE id = ?", id);
+  const title = row?.["title"];
+  return typeof title === "string" && title.trim() ? title.trim() : undefined;
 }
 
 /** 有界读取会话日志尾部；输入官方 home/日志路径；返回事件状态；目录越界或读取失败抛错误。 */
@@ -173,7 +171,7 @@ async function journal(
 }
 
 /** 同时核对数据库、日志和官方 IPC；输入 session ID；返回可恢复状态；无法核实时抛中文 Error。 */
-export async function readSessionState(id: string): Promise<SessionState> {
+export async function readSessionState(id: string, readRunning?: (home: string, id: string, file: string) => Promise<boolean | undefined>): Promise<SessionState> {
   if (!SESSION.test(id)) {
     throw new Error("会话标识无效。");
   }
@@ -194,7 +192,22 @@ export async function readSessionState(id: string): Promise<SessionState> {
     return { outcome: "unknown" };
   }
   const state = await journal(home, row["rollout_path"]);
-  const running = await readNativeCodexSessionRunning(home, id);
+  const terminalTurnId = ["completed", "interrupted", "stopped"].includes(state.outcome) ? state.turnId : undefined;
+  const current = readRunning ? undefined : await windowRecoveryState(id, row["rollout_path"], terminalTurnId);
+  const cwd = typeof row["cwd"] === "string" ? row["cwd"] : undefined;
+  // 重启时窗口和日志可能先后更新。双方都给出轮次却不一致时，无法确认哪一轮仍可恢复。
+  if (current && state.turnId && state.turnId !== current.turnId) {
+    return {outcome: "unknown", rolloutPath: row["rollout_path"], cwd};
+  }
+  if (current?.historyOnly) {
+    const agrees = current.turnStatus === "completed" ? state.outcome === "completed" :
+      current.turnStatus === "failed" ? state.outcome === "interrupted" :
+      state.outcome === "stopped" || (state.outcome === "interrupted" && state.quotaLimited);
+    if (!agrees || await readNativeCodexSessionRunning(home, id) === true) {
+      return {outcome: "unknown", rolloutPath: row["rollout_path"], cwd};
+    }
+  }
+  const running = current?.running ?? (readRunning ? await readRunning(home, id, row["rollout_path"]) : await readNativeCodexSessionRunning(home, id));
   const goal = await query(
     home,
     "goals",
@@ -204,6 +217,14 @@ export async function readSessionState(id: string): Promise<SessionState> {
   const goalStatus =
     typeof goal?.["status"] === "string" ? goal["status"] : undefined;
   let outcome = state.outcome;
+  if (current) {
+    if (!state.turnId) {
+      state.quotaLimited = false; state.quotaLimitedAt = undefined;
+    }
+    state.turnId = current.turnId;
+    outcome = current.turnStatus === "completed" ? "completed" : current.turnStatus === "failed" ? "interrupted" :
+      current.turnStatus === "interrupted" ? (state.quotaLimited ? "interrupted" : "stopped") : "active";
+  }
   if (
     goalStatus &&
     ["paused", "complete", "completed", "blocked", "budget_limited"].includes(
@@ -229,9 +250,18 @@ export async function readSessionState(id: string): Promise<SessionState> {
     rolloutPath: row["rollout_path"],
     outcome,
     running,
-    cwd: typeof row["cwd"] === "string" ? row["cwd"] : undefined,
+    cwd,
     goalStatus,
   };
+}
+
+/** 仅打开所选历史对话；输入官方会话 UUID 及可选分栏；完成返回 void，标识无效或编辑器不可用时抛错。 */
+export async function openHistoryEditor(id: string, column?: number): Promise<void> {
+  if (!SESSION.test(id)) {throw new Error("会话标识无效。");}
+  await vscode.commands.executeCommand("vscode.openWith",
+    vscode.Uri.file(`/local/${id}`).with({ scheme: "openai-codex", authority: "route" }),
+    "chatgpt.conversationEditor",
+    { preview: false, preserveFocus: false, ...(column ? { viewColumn: column } : {}) });
 }
 
 /** 打开原官方会话并等待运行就绪；输入 session ID；返回 void；官方插件缺失或未就绪抛中文 Error。 */
@@ -254,19 +284,7 @@ export async function openSession(
       { action: "editor", id, column: options.column ?? 1 },
     );
     if (!existing) {
-      await vscode.commands.executeCommand(
-        "vscode.openWith",
-        vscode.Uri.file(`/local/${id}`).with({
-          scheme: "openai-codex",
-          authority: "route",
-        }),
-        "chatgpt.conversationEditor",
-        {
-          preview: false,
-          preserveFocus: false,
-          ...(options.column ? { viewColumn: options.column } : {}),
-        },
-      );
+      await openHistoryEditor(id, options.column);
     }
   };
   await waitWithin(
@@ -294,25 +312,29 @@ export async function openSession(
   if (!visibleRoute) {
     throw new Error("原 Codex 编辑器页面或输入框尚未就绪，恢复记录已保留。");
   }
-  if (
-    (await waitForNativeCodexSessionReady(
-      codexHome(),
-      id,
-      undefined,
-      40000,
-    )) !== true
-  ) {
-    throw new Error("原 Codex 会话尚未就绪，恢复记录已保留。");
-  }
+  await sessionReady(id);
 }
 
 /** 页面已按原位置打开后等待官方运行就绪，不另建编辑区；输入会话 ID；返回 void；超时抛中文错误。 */
 export async function sessionReady(id: string): Promise<void> {
-  if (
-    !(await waitForNativeCodexSessionReady(codexHome(), id, undefined, 40000))
-  ) {
+  if (!(await waitForWindowSessionReady(id))) {
     throw new Error("原会话尚未就绪，任务记录已保留。");
   }
+}
+
+/** 暂停本窗口准确的旧轮次；输入会话与已核对状态；官方确认暂停返回 true，自然完成或未提交返回 false；提交结果不明抛 Error。 */
+export async function pauseSession(id: string, state: SessionState): Promise<boolean> {
+  if (!state.turnId) {throw new NativeTurnNotSent("无法确认原任务轮次，未暂停。");}
+  if (state.rolloutPath && await windowRecoveryState(id, state.rolloutPath)) {
+    const result = record(await vscode.commands.executeCommand<unknown>("codexAccountHelper.bridge", {
+      action: "pause-recovery-turn", id, expectedTurnId: state.turnId, rolloutPath: state.rolloutPath,
+      pauseGoal: state.goalStatus === "active",
+    }));
+    if (result?.["notSent"] === true || result?.["settled"] === true) {return false;}
+    if (result?.["paused"] !== true) {throw new Error("官方未确认原任务暂停，记录已保留。");}
+    return true;
+  }
+  return cancelNativeCodexSessionTurn(codexHome(), id, state.turnId);
 }
 
 /** 经原官方 owner 继续任务；输入原会话/状态/确认回调；返回是否发送；不确定或拒绝抛 Error，不另起后台写入者。 */
@@ -321,12 +343,22 @@ export async function continueSession(
   state: SessionState,
   accepted: (turnId: string) => void,
 ): Promise<boolean> {
+  if (state.rolloutPath && await windowRecoveryState(id, state.rolloutPath)) {
+    const result = record(await vscode.commands.executeCommand<unknown>("codexAccountHelper.bridge", {
+      action: "resume-recovery-turn", id, expectedTurnId: state.turnId, rolloutPath: state.rolloutPath,
+      resumeGoal: state.goalStatus === "paused",
+    }));
+    if (result?.["notSent"] === true) {throw new NativeTurnNotSent("原任务状态或页面尚未就绪，未发送继续。");}
+    const turn = record(result?.["turn"]);
+    if (typeof turn?.["id"] !== "string" || !turn["id"].trim()) {throw new Error("官方未确认新的任务轮次，发送结果尚未确认。");}
+    accepted(turn["id"]); return true;
+  }
   const input = state.goalStatus
     ? []
     : [
         {
           type: "text",
-          text: "继续刚才因切换账号而中断的任务。先核对已有进度，仅完成尚未完成的部分。",
+          text: recoveryPrompt,
           text_elements: [],
         },
       ];

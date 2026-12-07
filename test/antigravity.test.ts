@@ -36,8 +36,23 @@ describe('Antigravity integration', () => {
     expect(editableConfigSchema.parse({ ...old, executor: { tool: 'antigravity', model: 'gemini-test', effort: 'high', instructions: '' } }).executor?.tool).toBe('antigravity');
   });
   it('offers Antigravity for every role and its native path', () => {
-    expect(teamMarkup().match(/<option value="antigravity">/g)).toHaveLength(3);
+    expect(teamMarkup().match(/<option value="antigravity">/g)).toHaveLength(7);
     expect(teamMarkup()).toContain('id="team-path-antigravity"');
+  });
+  it('accepts native Neon settings and resolves the old Cage alias before launching the CLI', async () => {
+    const settings = emptySettings();
+    const editor = { tool: 'antigravity', model: 'gemini-4-neon', effort: 'high', instructions: '' };
+    expect(editableConfigSchema.safeParse({ ...settings, cageEditor: editor }).success).toBe(true);
+    expect(editableConfigSchema.safeParse({ ...settings, cageEditor: { ...editor, model: 'gemini-4-carbon' } }).success).toBe(true);
+    expect(editableConfigSchema.safeParse({ ...settings, cageEditor: { ...editor, model: null } }).success).toBe(true);
+    const value = await request(); value.run.role = 'cageEditor'; value.run.binding.model = 'neon'; value.run.binding.effort = 'high';
+    const worker = await adapter();
+    vi.spyOn(worker, 'probe').mockResolvedValue({ tool: 'antigravity', command: value.profile.command, available: true, detail: '', reviewSupported: true,
+      defaultModel: editor.model, models: [{ id: editor.model, efforts: ['high'] }, { id: 'gemini-pro-orchestrator-neon', efforts: [] }] });
+    const handle = await worker.start(value, () => undefined);
+    expect((await handle.done).state).toBe('succeeded');
+    const report = JSON.parse(await readFile(join(value.task.project.root, 'acp-report.json'), 'utf8'));
+    expect(report.args.slice(report.args.indexOf('--model'), report.args.indexOf('--effort') + 2)).toEqual(['--model', editor.model, '--effort', 'high']);
   });
   it('finds the native binary at the same location used by the installed plugin', async () => {
     const home = await mkdtemp(join(tmpdir(), 'helper-agy-path-')); roots.push(home);
@@ -76,7 +91,13 @@ describe('Antigravity integration', () => {
     expect(report.args).not.toContain('acp'); expect(report.args).not.toContain('--continue'); expect(report.args).not.toContain('--dangerously-skip-permissions');
     expect(report.args).toEqual(expect.arrayContaining(['--input-format', 'stream-json', '--conversation', 'specific-review', '--mode', 'plan']));
     const settings = JSON.parse(report.args[report.args.indexOf('--settings') + 1]);
-    expect(settings.permissions.ask).toEqual(expect.arrayContaining(['write_file(*)', 'command(*)', 'mcp(*)']));
+    expect(settings.permissions.ask).toEqual(expect.arrayContaining(['write_file(*)', 'unsandboxed(*)', 'mcp(*)']));
+    expect(settings.toolPermission).toBe('request-review');
+    const queries = settings.permissions.allow.map((rule: string) => new RegExp(rule.slice('command(regex:'.length, -1)));
+    for (const command of ['rg --files', 'git --no-pager diff --no-ext-diff --no-textconv']) {
+      expect(queries.some((query: RegExp) => query.test(command))).toBe(true);
+      expect(queries.some((query: RegExp) => query.test(command + ' > output'))).toBe(false);
+    }
     expect(settings.permissions.deny).toBeUndefined();
   });
   it('allows the configured executor to edit within its project', async () => {

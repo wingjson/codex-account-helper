@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { record } from "../../models";
 import type { Capabilities, ToolProfile, WorkerAdapter, WorkerEvent, WorkerHandle, WorkerRequest } from "../contracts";
-import { checkExecutable, diagnostic, event, field, jsonWorker, launch, type Launcher } from "./process";
+import { checkExecutable, diagnostic, event, field, jsonWorker, launch, metadata, type Launcher } from "./process";
 
 /** 官方 Claude Code JSONL 接入；保留现有 provider/登录配置。 */
 export class ClaudeAdapter implements WorkerAdapter {
@@ -18,9 +18,14 @@ export class ClaudeAdapter implements WorkerAdapter {
       throw error;
     }));
     const env = record(record(data)?.["env"]);
-    const models = ["haiku", "sonnet", "opus", "fable"].map(id => ({ id, efforts: ["low", "medium", "high", "xhigh", "max"] }));
+    const help = await metadata(profile.command, ["--help"], process.cwd(), this.launcher);
+    const effortFlag = help.match(/^[ \t]*--effort\s+<[^>]+>[^\r\n]*(?:\r?\n[ \t]+(?!-)[^\r\n]*)*/m)?.[0] ?? "";
+    const cliEfforts = ["low", "medium", "high", "xhigh", "max"].filter(level => new RegExp("\\b" + level + "\\b").test(effortFlag));
+    const models = ["haiku", "sonnet", "opus", "fable"].map(id => ({ id, efforts: [] }));
     const host = field(env, "ANTHROPIC_BASE_URL");
-    return { tool: "claude", command: profile.command, available: true, detail: host ? `沿用现有服务商：${new URL(host).hostname}；模型授权需实际调用验证。` : "沿用现有 Claude Code 登录；模型授权需实际调用验证。", models, reviewSupported: true };
+    const provider = host ? new URL(host).hostname : "Claude Code";
+    return { tool: "claude", command: profile.command, available: true, models, cliEfforts, reviewSupported: true,
+      detail: "沿用 " + provider + "。强度来自本机 CLI，具体模型能否使用由服务商决定。" };
   }
 
   /** 运行或续接指定会话；输入任务快照和事件回调；返回句柄；参数/启动错误传播，认证错误进入 needs_input。 */

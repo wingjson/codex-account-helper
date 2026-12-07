@@ -71,6 +71,23 @@ describe('official structured worker interfaces',()=>{
     const r=await request('grok','executor','WRITE_PROBE');const h=await new GrokAdapter(launch('grok')).start(r,()=>{});
     expect((await h.done).state).toBe('succeeded');expect(await readFile(join(r.task.project.root,'permission.txt'),'utf8')).toBe('written');
   });
+  it("reports each Grok model’s own effort levels", async () => {
+    const r = await request("grok"); const result = await new GrokAdapter(launch("grok")).probe(r.profile);
+    expect(result.models).toContainEqual({ id: "grok-4.7", efforts: ["low", "medium", "high", "xhigh"] });
+    expect(result.models).toContainEqual({ id: "grok-4.5", efforts: ["low", "medium", "high"] });
+    expect(result.defaultModel).toBe("grok-test");
+  });
+  it("uses the effort options returned after Grok switches models", async () => {
+    const r = await request("grok"); r.run.binding.model = "grok-4.7"; r.run.binding.effort = "xhigh";
+    const a = new GrokAdapter(launch("grok"));
+    expect(await (await a.start(r, () => {})).done).toMatchObject({ state: "succeeded" });
+    r.run.binding.model = "grok-4.5";
+    await expect(a.start(r, () => {})).rejects.toThrow(/xhigh/);
+  });
+  it("reports the levels advertised by the installed Claude CLI", async () => {
+    const r = await request("claude");
+    expect(await new ClaudeAdapter(launch("claude")).probe(r.profile).then(x => x.cliEfforts)).toEqual(["low", "medium", "high"]);
+  });
   it('rejects unsupported Grok effort instead of silently substituting it',async()=>{
     const r=await request('grok');r.run.binding.effort='ultra';
     await expect(new GrokAdapter(launch('grok')).start(r,()=>{})).rejects.toThrow(/effort|等级|支持/);

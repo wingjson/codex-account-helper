@@ -1,8 +1,8 @@
 {
   "name": "codex-account-helper",
-  "displayName": "Codex 账号助手",
-  "description": "Codex account switching, task recovery, context handoff, and configurable agent collaboration for VS Code.",
-  "version": "1.5.9-pre.38",
+  "displayName": "AI账号助手",
+  "description": "AI account assistant with configurable coordination, execution, reviews and account recovery for VS Code.",
+  "version": "1.5.9-pre.67",
   "publisher": "local-tools",
   "license": "MIT",
   "engines": {
@@ -22,41 +22,61 @@
   "contributes": {
     "commands": [
       {
+        "command": "codexAccountHelper.history",
+        "title": "Codex：打开本地对话历史",
+        "icon": "$(history)"
+      },
+      {
         "command": "codexAccountHelper.collaboration",
-        "title": "Codex 账号助手：配置轻量协作"
+        "title": "AI账号助手：配置轻量协作"
       },
       {
         "command": "codexAccountHelper.open",
-        "title": "Codex 账号助手：打开账号管理"
+        "title": "AI账号助手：打开账号管理"
       },
       {
         "command": "codexAccountHelper.import",
-        "title": "Codex 账号助手：导入 auth.json"
+        "title": "AI账号助手：导入 auth.json"
       },
       {
         "command": "codexAccountHelper.refresh",
-        "title": "Codex 账号助手：刷新全部额度"
+        "title": "AI账号助手：刷新全部额度"
       },
       {
         "command": "codexAccountHelper.refreshLogin",
-        "title": "Codex 账号助手：刷新当前登录"
+        "title": "AI账号助手：刷新当前登录"
       },
       {
         "command": "codexAccountHelper.switch",
-        "title": "Codex 账号助手：切换账号"
+        "title": "AI账号助手：切换账号"
       },
       {
         "command": "codexAccountHelper.recover",
-        "title": "Codex 账号助手：恢复原对话与任务"
+        "title": "AI账号助手：恢复原对话与任务"
       },
       {
         "command": "codexAccountHelper.installBridge",
-        "title": "Codex 账号助手：修复历史入口与页面适配"
+        "title": "AI账号助手：修复历史入口与页面适配"
       }
     ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "codexAccountHelper.history",
+          "when": "activeCustomEditorId == chatgpt.conversationEditor && !codexAccountHelper.nativeHistory",
+          "group": "navigation"
+        }
+      ]
+    },
     "configuration": {
-      "title": "Codex 账号助手",
+      "title": "AI账号助手",
       "properties": {
+        "codexAccountHelper.cageExecutable": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Claude Cage 安裝目錄中的 resources/cage.exe。這個位置只用於本機啟動。"
+        },
         "codexAccountHelper.nodeExecutable": {
           "type": "string",
           "default": "",
@@ -75,7 +95,7 @@
         "codexAccountHelper.autoContextHandoffEnabled": {
           "type": "boolean",
           "default": true,
-          "description": "首次观察到新压缩后，等待原轮次完成，自动生成摘要并在全新 Codex 对话中接续。保留旧对话；用户停止、状态不明或提交结果不确定时不自动重试。"
+          "description": "观察到压缩或已压缩会话继续工作后，等待原轮次完成，生成摘要并切换到带日期和原标题的全新对话。新页面就绪后关闭旧标签，保留历史；停止或发送不确定时不自动重发。"
         },
         "codexAccountHelper.hourlyThreshold": {
           "type": "number",
@@ -118,11 +138,14 @@
   "dependencies": {
     "@agentclientprotocol/sdk": "2.2.0",
     "@modelcontextprotocol/sdk": "1.32.2",
+    "opencc-js": "1.4.2",
+    "stream-json": "1.9.1",
     "undici": "6.29.1",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/node": "^20.16.11",
+    "@types/stream-json": "1.7.8",
     "@types/vscode": "^1.101.0",
     "@typescript-eslint/eslint-plugin": "^8.61.0",
     "@typescript-eslint/parser": "^8.61.0",

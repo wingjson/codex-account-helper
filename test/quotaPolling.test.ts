@@ -48,13 +48,14 @@ beforeEach(async () => {
 afterEach(async () => {
   for (const runtime of runtimes.splice(0)) {
     runtime.dispose();
-    await (runtime as unknown as { maintenanceWork?: Promise<void> }).maintenanceWork;
+    const pending = runtime as unknown as { maintenanceWork?: Promise<void>; handoffCheck?: Promise<void> };
+    await Promise.all([pending.maintenanceWork, pending.handoffCheck]);
   }
   vi.restoreAllMocks(); vi.useRealTimers(); vi.unstubAllEnvs();
   await rm(root, { recursive: true, force: true });
 });
 
-async function setup(allDue = false) {
+async function setup(allDue = false, beforeStart?: (runtime: Runtime) => void) {
   const secrets = new Map<string, string>();
   const runtime = new Runtime({
     globalStorageUri: { fsPath: join(root, "store") }, logUri: { fsPath: join(root, "window", "exthost", "helper") },
@@ -75,6 +76,7 @@ async function setup(allDue = false) {
   const recoveryCapture = vi.spyOn(runtime.recovery, "capture").mockResolvedValue(undefined);
   vi.spyOn(runtime, "restoreTasks").mockResolvedValue();
   const switchAccount = vi.spyOn(runtime, "switchAccount").mockResolvedValue(false);
+  beforeStart?.(runtime);
   await runtime.start();
   Object.assign(runtime, { lastAll: allDue ? 0 : Date.now(), lastCurrent: 0 });
   const tick = async () => {
@@ -83,6 +85,32 @@ async function setup(allDue = false) {
   };
   return { runtime, a, b, saveViews, recoveryCapture, switchAccount, tick };
 }
+
+it.each([false, true])("switches the login on disk once from the timer when the initial window check fails=%s", async failsAtStartup => {
+  ports.snapshot.mockResolvedValue([{surface: "sidebar", column: 1, active: true, path: "/"}]);
+  vi.spyOn(ContextHandoffRuntime.prototype, "tick").mockResolvedValue();
+  vi.mocked(Provider.prototype.quota).mockImplementation(async auth => ({
+    quota: {hourly: auth.tokens.account_id === "fixture-a" ? 5 : 90, weekly: 90, checkedAt: Date.now()},
+  }));
+  const {runtime, a, b} = await setup(true, instance => {
+    vi.mocked(instance.store.views).mockRestore();
+    vi.mocked(instance.store.saveViews).mockRestore();
+    vi.mocked(instance.restoreTasks).mockRestore();
+    vi.mocked(instance.switchAccount).mockRestore();
+    if (failsAtStartup) {vi.spyOn(instance.views, "inUse").mockRejectedValueOnce(new Error("fixture window loading"));}
+  });
+  if (!failsAtStartup) {await vi.waitFor(() => expect(runtime.message).toBe("准备就绪。"));}
+  expect(await runtime.activeId()).toBe(a.account.id);
+  await vi.advanceTimersByTimeAsync(3000);
+  await vi.waitFor(() => expect(ports.command.mock.calls.filter(([cmd]) => cmd === "workbench.action.reloadWindow")).toHaveLength(1));
+  expect(await runtime.activeId()).toBe(b.account.id);
+  const switched = await runtime.store.state();
+  expect(switched.activeId).toBe(b.account.id);
+  expect(switched.generation).toBeTruthy();
+  await vi.advanceTimersByTimeAsync(9000);
+  expect((await runtime.store.state()).generation).toBe(switched.generation);
+  expect(ports.command.mock.calls.filter(([cmd]) => cmd === "workbench.action.reloadWindow")).toHaveLength(1);
+});
 
 it("the actual timer refreshes current quota on schedule while a Codex page has no route", async () => {
   const { runtime, a, saveViews, recoveryCapture, switchAccount, tick } = await setup();
@@ -225,26 +253,41 @@ it("records the current account check time before slow later accounts and keeps 
   expect(Provider.prototype.listResetCredits).toHaveBeenCalledTimes(2);
 });
 
-it.each(["switching", "disposed"])("does not begin a handoff after card maintenance completes while %s", async state => {
+it.each(["switching", "disposed"])("does not begin a handoff when the next check runs while %s", async state => {
+  const handoff = vi.spyOn(ContextHandoffRuntime.prototype, "tick").mockResolvedValue();
+  const { runtime, tick } = await setup();
+  ports.snapshot.mockResolvedValue([{ surface: "editor", column: 2, active: true, path: "/local/" + savedViews.items[0]!.id }]);
+  if (state === "disposed") runtime.dispose();
+  else Object.assign(runtime, { switching: true });
+  await tick();
+  expect(handoff).not.toHaveBeenCalled();
+});
+
+it("checks handoff even when account capture throws", async () => {
+  const handoff = vi.spyOn(ContextHandoffRuntime.prototype, "tick").mockResolvedValue();
+  const { runtime, recoveryCapture, tick } = await setup();
+  recoveryCapture.mockRejectedValue(new Error("capture failed"));
+  await tick();
+  expect(runtime.message).toBe("capture failed");
+  expect(handoff).toHaveBeenCalledTimes(1);
+});
+
+it("checks handoff while quota polling is still waiting", async () => {
+  const handoff = vi.spyOn(ContextHandoffRuntime.prototype, "tick").mockResolvedValue();
+  const { tick } = await setup();
   let finish = () => {};
   const pending = new Promise<void>(resolve => { finish = resolve; });
-  const handoff = vi.spyOn(ContextHandoffRuntime.prototype, "tick").mockResolvedValue();
-  const { runtime, tick } = await setup(true);
-  ports.snapshot.mockResolvedValue([{ surface: "editor", column: 2, active: true, path: `/local/${savedViews.items[0]!.id}` }]);
-  const cards = vi.mocked(Provider.prototype.listResetCredits).mockImplementation(async () => {
-    await pending; return { availableCount: 0, credits: [], checkedAt: Date.now() };
+  vi.mocked(Provider.prototype.quota).mockImplementation(async () => {
+    await pending;
+    return { quota: { hourly: 42, weekly: 91, checkedAt: Date.now() } };
   });
+  const monitor = tick();
   try {
-    await tick();
-    await vi.waitFor(() => expect(cards).toHaveBeenCalled());
-    if (state === "disposed") runtime.dispose();
-    else Object.assign(runtime, { switching: true });
-    finish();
-    await (runtime as unknown as { maintenanceWork?: Promise<void> }).maintenanceWork;
-    expect(handoff).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(Provider.prototype.quota).toHaveBeenCalled());
+    expect(handoff).toHaveBeenCalledTimes(1);
   } finally {
-    finish(); Object.assign(runtime, { switching: false });
-    await (runtime as unknown as { maintenanceWork?: Promise<void> }).maintenanceWork;
+    finish();
+    await monitor;
   }
 });
 

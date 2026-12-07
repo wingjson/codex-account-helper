@@ -29,7 +29,7 @@ export class Panel implements vscode.Disposable {
     }
     const panel = vscode.window.createWebviewPanel(
       "codexAccountHelper.panel",
-      "Codex 账号助手",
+      "AI账号助手",
       vscode.ViewColumn.Active,
       {
         enableScripts: true,
@@ -48,8 +48,8 @@ export class Panel implements vscode.Disposable {
       .asWebviewUri(vscode.Uri.joinPath(this.extensionUri, "media", "panel.js"))
       .toString();
     const teamJs = panel.webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, "media", "team.js")).toString();
-    panel.webview.html = `<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${panel.webview.cspSource}; script-src 'nonce-${nonce}';"><link rel="stylesheet" href="${css}"><title>Codex 账号助手</title></head><body data-pane="${pane}"><main>
-<header><div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M19 8a8 8 0 0 0-13-2L3 9m0-5v5h5M5 16a8 8 0 0 0 13 2l3-3m0 5v-5h-5"/></svg></span><div><h1>账号轮换</h1><p>Codex 账号助手</p></div></div><span class="local-badge"><i></i> 本机运行</span></header>
+    panel.webview.html = `<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${panel.webview.cspSource}; script-src 'nonce-${nonce}';"><link rel="stylesheet" href="${css}"><title>AI账号助手</title></head><body data-pane="${pane}"><main>
+<header><div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M19 8a8 8 0 0 0-13-2L3 9m0-5v5h5M5 16a8 8 0 0 0 13 2l3-3m0 5v-5h-5"/></svg></span><div><h1>账号轮换</h1><p>AI账号助手</p></div></div><span class="local-badge"><i></i> 本机运行</span></header>
 <nav class="panel-tabs" aria-label="管理页"><button id="tab-accounts" aria-selected="true">账号轮换</button><button id="tab-team" aria-selected="false">轻量协作</button></nav><div id="accounts-pane"><section class="overview" aria-label="当前账号"><div class="overview-title"><div><span class="eyebrow">正在使用</span><h2 id="current-email">尚未导入当前账号</h2><span class="plan-badge" id="current-plan">套餐待识别</span></div><span class="badge" id="current-order">—</span></div><div class="overview-quotas" id="current-quota"></div><div class="overview-foot"><span id="updated">等待额度查询</span><span>切号后恢复原对话</span></div></section>
 <div class="toolbar"><button id="import"><span aria-hidden="true">＋</span> 导入账号</button><button id="refresh" class="secondary"><span aria-hidden="true">↻</span> 刷新额度</button><button id="refresh-login" class="secondary">刷新登录</button><button id="recover" class="secondary">恢复对话与任务</button></div>
 <div id="notice" role="status">正在加载…</div>

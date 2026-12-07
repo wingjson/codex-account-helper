@@ -1,5 +1,7 @@
 import * as vscode from "vscode";
 import { setTimeout as delay } from "node:timers/promises";
+import { relative, resolve } from "node:path";
+import { normalizeNativePath } from "./utils/nativePaths";
 import { record } from "./models";
 import { codexHome } from "./sessions";
 import { waitForNativeCodexSessionReady } from "./services/codexNativeSessionStatus";
@@ -60,7 +62,7 @@ export async function bridgeViews(): Promise<BridgeView[]> {
     )
   ) {
     throw new Error(
-      "当前窗口尚未连接 Codex 侧边栏。请执行“Codex 账号助手：修复历史入口与页面适配”；显示安装成功后再重载窗口。",
+      "当前窗口尚未连接 Codex 侧边栏。请执行“AI账号助手：修复历史入口与页面适配”；显示安装成功后再重载窗口。",
     );
   }
   const value = record(
@@ -97,6 +99,53 @@ export async function bridgeViews(): Promise<BridgeView[]> {
   }
   return views;
 }
+/** 从本窗口读取准确会话的运行状态，指定日志时一并核对身份。旧接口或未加载时返回 undefined。 */
+export async function windowSessionRunning(id: string, rolloutPath?: string): Promise<boolean | undefined> {
+  try {
+    const result = record(await vscode.commands.executeCommand<unknown>("codexAccountHelper.bridge", { action: "context-thread-status", id }));
+    if (result?.["id"] !== id || typeof result["running"] !== "boolean" || typeof result["path"] !== "string") {return undefined;}
+    if (rolloutPath && relative(resolve(normalizeNativePath(rolloutPath)), resolve(normalizeNativePath(result["path"]))) !== "") {return undefined;}
+    return result["running"];
+  } catch {return undefined;}
+}
+
+/** 等待本窗口或已验证的旧原生通道就绪；输入会话和毫秒上限；确认运行/空闲返回 true，超时 false；原生读取错误传播。 */
+export async function waitForWindowSessionReady(id: string, timeoutMs = 40000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await windowSessionRunning(id) !== undefined) {return true;}
+    if (await waitForNativeCodexSessionReady(codexHome(), id, undefined, Math.min(400, Math.max(1, deadline - Date.now())))) {return true;}
+    if (Date.now() < deadline) {await delay(Math.min(200, deadline - Date.now()));}
+  }
+  return false;
+}
+
+/** 本窗口官方进程确认的最近轮次；不含消息正文或凭据。 */
+export interface WindowRecoveryState {
+  /** 未在本窗口加载，仅从官方历史核对到已结束的指定轮次。 */ historyOnly?: true;
+  /** 是否仍在执行，false 表示官方已确认空闲。 */ running: boolean;
+  /** 最近轮次的准确标识，不依赖有界日志尾部。 */ turnId: string;
+  /** 官方轮次状态，用于区分完成、停止和失败。 */ turnStatus: "inProgress" | "interrupted" | "completed" | "failed";
+}
+/** 读取与数据库日志一致的本窗口轮次；输入会话及日志路径；返回确认状态，旧桥接或未加载时 undefined；只读错误按未知处理。 */
+export async function windowRecoveryState(id: string, rolloutPath: string, terminalTurnId?: string): Promise<WindowRecoveryState | undefined> {
+  try {
+    const result = record(await vscode.commands.executeCommand<unknown>("codexAccountHelper.bridge", {
+      action: "recovery-thread-status", id, ...(terminalTurnId ? {terminalTurnId} : {}),
+    }));
+    if (result?.["id"] !== id || typeof result["running"] !== "boolean" || typeof result["path"] !== "string" ||
+      relative(resolve(normalizeNativePath(rolloutPath)), resolve(normalizeNativePath(result["path"]))) !== "" ||
+      typeof result["turnId"] !== "string" || !result["turnId"] || result["turnId"].length > 256) {return undefined;}
+    const turnStatus = result["turnStatus"];
+    if (turnStatus !== "inProgress" && turnStatus !== "interrupted" && turnStatus !== "completed" && turnStatus !== "failed") {return undefined;}
+    if (result["historyOnly"] === true) {
+      if (result["running"] || result["turnId"] !== terminalTurnId || turnStatus === "inProgress") {return undefined;}
+      return {running: false, turnId: result["turnId"], turnStatus, historyOnly: true};
+    }
+    return {running: result["running"], turnId: result["turnId"], turnStatus};
+  } catch {return undefined;}
+}
+
 /** 在原侧边栏定位原会话；输入官方会话 ID；返回 void；路由未确认或 owner 未就绪抛中文错误。 */
 export async function sidebarSession(id: string): Promise<void> {
   if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) {
@@ -117,7 +166,7 @@ export async function sidebarSession(id: string): Promise<void> {
       )
     ) {
       if (
-        await waitForNativeCodexSessionReady(codexHome(), id, undefined, 40000)
+        await waitForWindowSessionReady(id)
       ) {
         return;
       }

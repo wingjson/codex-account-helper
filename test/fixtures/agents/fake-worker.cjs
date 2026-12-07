@@ -3,15 +3,27 @@ const {writeFileSync}=require('node:fs');
 const {join}=require('node:path');
 const tool=process.argv[2];const args=process.argv.slice(3);
 if(args[0]==='mcp'){process.stdout.write(JSON.stringify((process.env.CODEX_HOME||'').includes('TEAM_HOME_TEST')?[{name:'external_write_service'}]:[]));process.exit(0);}
+if(tool==="claude"&&args[0]==="--help"){process.stdout.write("  --effort <level>   Effort level for the current session (low, medium, high)\n  --model <MODEL>    Model\n");process.exit(0);}
 function output(value){process.stdout.write(JSON.stringify(value)+'\n');}
 if(tool==='grok'){
-  const rl=readline.createInterface({input:process.stdin});let waiting;let effort='low';let model='grok-test';
+  const rl=readline.createInterface({input:process.stdin});let waiting;let effort="low";let model="grok-test";
+  const modelLevels = {"grok-test":["low","high"], "grok-4.7":["low","medium","high","xhigh"], "grok-4.5":["low","medium","high"]};
+  const choices = values => values.map(value => ({value, name:value}));
+  const configOptions = () => [
+    {id:"model",name:"Model",category:"model",type:"select",currentValue:model,options:choices(Object.keys(modelLevels))},
+    {id:"reasoning_effort",name:"Effort",category:"thought_level",type:"select",currentValue:effort,options:choices(modelLevels[model])}
+  ];
+  const models = () => ({currentModelId:model,availableModels:Object.entries(modelLevels).map(([modelId,levels])=>({modelId,name:modelId,_meta:{reasoningEfforts:levels.map(value=>({value}))}}))});
   rl.on('line',line=>{
     const m=JSON.parse(line);const result=x=>output({jsonrpc:'2.0',id:m.id,result:x});
     if(args.includes('--hang-setup')&&m.method==='session/new')return;
     if(m.method==='initialize')result({protocolVersion:1,agentCapabilities:{loadSession:true},authMethods:[]});
-    else if(m.method==='session/new'||m.method==='session/load')result({sessionId:'test-grok-session',configOptions:[{id:'model',name:'Model',category:'model',type:'select',currentValue:model,options:[{value:'grok-test',name:'Test'}]},{id:'reasoning_effort',name:'Effort',category:'thought_level',type:'select',currentValue:effort,options:[{value:'low',name:'Low'},{value:'high',name:'High'}]}]});
-    else if(m.method==='session/set_config_option'){if(m.params.configId==='model')model=m.params.value;else effort=m.params.value;result({configOptions:[]});}
+    else if(m.method==='session/new'||m.method==='session/load')result({sessionId:'test-grok-session',configOptions:configOptions(),models:models()});
+    else if(m.method==='session/set_config_option'){
+      if(m.params.configId==='model')model=m.params.value;
+      else if(!args.includes('--ignore-effort'))effort=m.params.value;
+      result({configOptions:configOptions()});
+    }
     else if(m.method==='session/prompt'){
       const prompt=m.params.prompt.map(x=>x.text||'').join('');
       if(prompt.includes('WRITE_PROBE')){

@@ -76,14 +76,20 @@ export class Runtime implements vscode.Disposable {
   private information = "准备就绪。";
   private recoveryFailure: string | undefined;
   private restoringWork: Promise<void> | undefined;
+  /** 启动恢复尚有明确未提交的任务或页面未打开，沿用后台检查继续等待就绪。 */
+  private recoveryPending = false;
+  /** 已恢复过页面后，后台重试只处理队列，避免反复切换标签和焦点。 */
+  private restoredViews = false;
   private readonly contextHandoff: ContextHandoffRuntime;
+  private handoffCheck: Promise<void> | undefined;
   /** 展示最近恢复失败，直到用户重试；无输入；返回中文状态；不抛异常。 */
   get message(): string {
     return this.recoveryFailure ?? this.information;
   }
 
-  /** 输入扩展上下文；建立本机服务；无返回；代理配置无效抛 Error。 */
-  constructor(private readonly context: vscode.ExtensionContext, private readonly agentJobs?: Pick<AgentClient, "prepareCodexAuthSwitch" | "finishCodexAuthSwitch">) {
+  /** 输入扩展上下文、可选协作客户端及本机步骤日志回调；建立本机服务；无返回；代理配置无效抛 Error。 */
+  constructor(private readonly context: vscode.ExtensionContext, private readonly agentJobs?: Pick<AgentClient, "prepareCodexAuthSwitch" | "finishCodexAuthSwitch">,
+    private readonly trace: (message: string) => void = () => {}) {
     this.store = new Store(context);
     const proxy = vscode.workspace
       .getConfiguration("http")
@@ -126,10 +132,17 @@ export class Runtime implements vscode.Disposable {
         }
       }),
     );
-    if (
-      settings().autoResume &&
-      ((await this.views.hasPendingRestore()) || (await this.views.inUse()))
-    ) {
+    let shouldRestore = false;
+    if (settings().autoResume) {
+      try {
+        shouldRestore = await this.views.hasPendingRestore() || await this.views.inUse();
+      } catch (error) {
+        // 启动时页面可能还未就绪。下一次定时检查会先确认窗口，再尝试恢复。
+        this.recoveryPending = true;
+        this.notice(error instanceof Error ? error.message : "暂时无法读取本窗口状态，等待下次检查。");
+      }
+    }
+    if (shouldRestore) {
       void this.restoreTasks()
         .finally(() => {
           this.initializing = false;
@@ -340,8 +353,8 @@ export class Runtime implements vscode.Disposable {
   private canMaintain(): boolean {
     return !this.disposed && !this.initializing && !this.switching && !this.reloading && !this.restoringWork;
   }
-  /** 推进卡片维护，allowHandoff 表示本轮页面检查已通过；返回共享在途操作；错误显示后保留原任务，不传播。 */
-  private maintain(allowHandoff: boolean): Promise<void> {
+  /** 推进卡片维护；无输入；返回共享在途操作；错误显示后不传播。 */
+  private maintain(): Promise<void> {
     if (!this.canMaintain()) {return Promise.resolve();}
     if (this.maintenanceWork) {return this.maintenanceWork;}
     const work = (async () => {
@@ -371,15 +384,20 @@ export class Runtime implements vscode.Disposable {
         if (!this.canMaintain()) {return;}
         this.changed.fire();
       }
-      if (allowHandoff && await this.views.inUse() && this.canMaintain()) {
-        try {await this.contextHandoff.tick();}
-        catch {if (!this.disposed) {this.notice("自动交接检查暂未完成，原任务和账号监控继续保留。");}}
-      }
     })().catch(error => {
       if (!this.disposed) {this.notice(error instanceof Error ? error.message : "后台维护失败，额度监控继续保留。");}
     }).finally(() => {if (this.maintenanceWork === work) {this.maintenanceWork = undefined;}});
     this.maintenanceWork = work;
     return work;
+  }
+  /** 检查本窗口的自动交接；无输入及返回；并行于额度检查，错误显示后不传播。 */
+  private checkContextHandoff(): void {
+    if (this.handoffCheck || !this.canMaintain()) {return;}
+    this.handoffCheck = (async () => {
+      if (await this.views.inUse() && this.canMaintain()) {await this.contextHandoff.tick();}
+    })().catch(() => {
+      if (!this.disposed) {this.notice("自动交接检查暂未完成，原任务记录已保留。");}
+    }).finally(() => {this.handoffCheck = undefined;});
   }
   /** 切换账号；id 为目标，expectedId 仅自动切号使用，force 仅显式手动绕过页面就绪并重载；返回账号是否变化；存储、凭据及任务暂停错误传播。 */
   async switchAccount(id: string, expectedId?: string, force = false): Promise<boolean> {
@@ -387,6 +405,9 @@ export class Runtime implements vscode.Disposable {
     if (this.switching || this.reloading) {
       return false;
     }
+    const source = expectedId !== undefined ? "自动切换" : force ? "手动强制切换" : "手动切换";
+    let stage = "等待当前窗口就绪";
+    this.trace(`${source}开始。`);
     this.switching = true;
     try {
       await this.contextHandoff.settled();
@@ -398,18 +419,25 @@ export class Runtime implements vscode.Disposable {
         await this.restoringWork;
       }
       if (expectedId !== undefined && !(await this.views.inUse())) {
+        this.trace(`${source}取消：当前窗口没有打开 Codex。`);
         return false;
       }
       // 缺少桥接不能视为没有打开 Codex，否则会先改登录再跳过重载。
       // 明确关闭自动恢复时仍沿用手动换登录、由用户重载的行为。
       if (settings().autoResume && !force) {
+        stage = "读取原窗口页面";
         await bridgeViews();
       }
       // 在改登录之前保存原任务，不能在错误凭据写入后才尝试收集。
       if ((settings().autoResume || force) && (force || (await this.views.inUse()))) {
-        if (force) {await this.views.capture(true, true);} else {await this.views.capture(true);}
-        await this.recovery.prepareReload();
+        stage = "保存原窗口页面";
+        const ids = force ? await this.views.capture(true, true) : await this.views.capture(true);
+        stage = "核对并保存原任务";
+        this.trace(`${source}已保存原页面，开始核对原任务。`);
+        await this.recovery.prepareReload(ids);
+        this.trace(`${source}已核对并保存原任务。`);
       }
+      stage = "保存账号切换结果";
       const switched = await withLock(
         this.store.directory,
         `credential-${id}`,
@@ -471,6 +499,7 @@ export class Runtime implements vscode.Disposable {
           }),
       );
       if (!switched) {
+        this.trace(`${source}未更改当前账号。`);
         if (force) {
           this.notice("当前已是目标账号，正在保留记录并强制重载本窗口…");
           await this.performReload(true);
@@ -480,13 +509,18 @@ export class Runtime implements vscode.Disposable {
         this.notice("账号没有变化，无需重载。");
         return false;
       }
+      this.trace(`${source}已写入账号切换结果。`);
       this.notice("账号已切换，正在准备重载并恢复原任务…");
       if (settings().autoResume || force) {
+        stage = "准备重载窗口";
         await this.performReload(force);
       } else {
         this.notice("账号已切换；自动重载已关闭，请手动重载 VS Code。");
       }
       return true;
+    } catch (error) {
+      this.trace(`${source}失败，最后一步为“${stage}”。`);
+      throw error;
     } finally {
       this.switching = false;
     }
@@ -513,14 +547,15 @@ export class Runtime implements vscode.Disposable {
         this.notice("本窗口未打开 Codex，已跳过自动重载。");
         return;
       }
-      if (force) {await this.views.capture(true, true);} else {await this.views.capture(true);}
-      await this.recovery.prepareReload();
+      const ids = force ? await this.views.capture(true, true) : await this.views.capture(true);
+      await this.recovery.prepareReload(ids);
       if (!force && !(await this.views.inUse())) {
         await this.views.cancelReload();
         this.reloading = false;
         this.notice("Codex 页面已关闭，已跳过自动重载。");
         return;
       }
+      this.trace("原窗口已准备就绪，正在请求 VS Code 重载当前窗口。");
       await vscode.commands.executeCommand("workbench.action.reloadWindow");
     } catch (error) {
       this.reloading = false;
@@ -530,6 +565,7 @@ export class Runtime implements vscode.Disposable {
   }
   /** 一次本机检查；无输入；完成返回 void；异常由调用者显示，重复检查合并。 */
   private async tick(): Promise<void> {
+    this.checkContextHandoff();
     if (
       this.ticking ||
       this.initializing ||
@@ -541,12 +577,14 @@ export class Runtime implements vscode.Disposable {
     }
     this.ticking = true;
     let inUse = false;
-    let monitorCompleted = false;
     try {
       if (!(inUse = await this.views.inUse())) {
         return;
       }
       const options = settings();
+      if (options.autoResume && this.recoveryPending && !this.restoringWork && Date.now() - this.lastCapture > 8000) {
+        await this.restoreTasks().catch(() => undefined);
+      }
       const state = await this.store.state();
       const active = await this.activeId();
       if (Date.now() - this.lastAuthCheck >= 60000) {
@@ -642,12 +680,11 @@ export class Runtime implements vscode.Disposable {
           this.notice("当前账号已到阈值，但没有可用候选账号；已停止轮换。");
         }
       }
-      monitorCompleted = true;
       this.changed.fire();
     } finally {
       this.ticking = false;
       const pendingMaintenance = this.maintenanceWork;
-      const maintenance = this.maintain(monitorCompleted);
+      const maintenance = this.maintain();
       // 无 Codex 页面时维持原有临期检查完成语义；活跃窗口的额度监控不等待维护。
       if (!inUse && !pendingMaintenance) {await maintenance;}
     }
@@ -674,8 +711,21 @@ export class Runtime implements vscode.Disposable {
     this.recoveryFailure = undefined;
     this.notice("正在恢复原对话，等待页面和输入框就绪…");
     try {
-      const opened = await this.views.restore(manual);
-      const resumed = await this.recovery.restore();
+      let pageError: Error | undefined;
+      let opened = 0;
+      if (manual || !this.restoredViews || await this.views.hasPendingRestore()) {
+        try {opened = await this.views.restore(manual);}
+        catch (error) {pageError = error instanceof Error ? error : new Error("原对话页面打开失败，记录已保留。");}
+      }
+      this.restoredViews = true;
+      // 一个页面启动失败时，其余已就绪的原对话仍可收到继续。
+      let resumed = 0;
+      try {resumed = await this.recovery.restore();}
+      catch (error) {
+        if (pageError && error instanceof Error) {throw new Error(pageError.message + " " + error.message);}
+        throw error;
+      }
+      if (pageError) {throw pageError;}
       if (manual || opened || resumed) {
         this.notice(
           opened || resumed
@@ -690,6 +740,8 @@ export class Runtime implements vscode.Disposable {
         error instanceof Error ? error.message : "原对话恢复失败，记录已保留。";
       this.changed.fire();
       throw error;
+    } finally {
+      this.recoveryPending = await this.views.hasPendingRestore() || await this.recovery.retryable();
     }
   }
   /** 停止本窗口监控并释放连接；无参数；无返回；关闭错误不阻止 VS Code 退出。 */

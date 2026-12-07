@@ -188,6 +188,23 @@ describe('owned collaboration tasks',()=>{
   const {runner,task}=await setup();const run=await runner.runRole({taskId:task.id,stepKey:'execute',role:'executor',prompt:'implement',expectedRevision:1});await finished(runner,task.id,run.id);
   await expect(runner.closeTask({taskId:task.id,status:'succeeded',evidence:[{criterionId:'C1',status:'passed',evidence:'test passed'}]})).rejects.toThrow(/审查/);
  });
+ it('requires each configured reviewer on the same artifact and retains the first reviewer objection',async()=>{
+  const issue={criterionId:'C1',severity:'blocking' as const,description:'check the edge case',evidence:'an independent concern'};
+  const {runner,task,store,config,root}=await setup({reviewSequence:[[issue],[]]});
+  await store.saveProjectConfig(root,{...config.settings,reviewer2:config.settings.reviewer},1);
+  const exec=await runner.runRole({taskId:task.id,stepKey:'execute',role:'executor',prompt:'implement',expectedRevision:2});
+  await finished(runner,task.id,exec.id);
+  const review={taskId:task.id,afterRunId:exec.id,prompt:'review',expectedRevision:2};
+  const first=await runner.runRole({...review,role:'reviewer',stepKey:'one'});
+  expect((await finished(runner,task.id,first.id)).findings).toEqual([issue]);
+  const close={taskId:task.id,status:'succeeded' as const,evidence:[{criterionId:'C1',status:'passed' as const,evidence:'verified with the approved fixture'}]};
+  await expect(runner.closeTask(close)).rejects.toThrow(/审查/);
+  const second=await runner.runRole({...review,role:'reviewer2',stepKey:'two'});
+  expect((await finished(runner,task.id,second.id)).findings).toEqual([]);
+  await expect(runner.runRole({...review,role:'reviewer2',stepKey:'repeat-two'})).rejects.toThrow(/审查/);
+  await expect(runner.closeTask(close)).rejects.toThrow(/阻塞/);
+  expect((await runner.closeTask({...close,reviewNotes:'C1 was confirmed with a separate focused edge-case fixture.'})).state).toBe('succeeded');
+ });
  it('rejects acceptance based on an artifact changed after review',async()=>{
   const {runner,task,root}=await setup();const run=await runner.runRole({taskId:task.id,stepKey:'execute',role:'executor',prompt:'implement',expectedRevision:1});await finished(runner,task.id,run.id);
   const review=await runner.runRole({taskId:task.id,stepKey:'review',role:'reviewer',afterRunId:run.id,prompt:'review C1',expectedRevision:1});await finished(runner,task.id,review.id);

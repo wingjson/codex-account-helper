@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
 import { installOfficialBridge } from "../src/bridgePatch";
@@ -239,3 +239,75 @@ describe.skipIf(!process.env["CODEX_BRIDGE_UPSTREAM"] && !existsSync(join(upstre
     expect(errors).toHaveLength(1);
   });
 });
+
+const currentUpstream = process.env["CODEX_BRIDGE_UPSTREAM_CURRENT"];
+
+it.skipIf(!currentUpstream)("restores route probes on the reviewed official 26.1117.41037 bundle", async () => {
+  const currentBus = "webview/assets/app-initial-83cfc9b74f22.js";
+  const currentRouter = "webview/assets/app-initial-30fc13281a3b.js";
+  const assets = [provider, currentBus, currentRouter];
+  await mkdir(workspace, { recursive: true });
+  const root = await mkdtemp(join(workspace, "bridge-current-"));
+  try {
+    for (const file of ["package.json", ...assets]) {
+      await mkdir(join(root, file, ".."), { recursive: true });
+      await cp(join(currentUpstream!, file), join(root, file));
+    }
+    expect(await installOfficialBridge(root, process.cwd())).toBe(true);
+    expect(await installOfficialBridge(root, process.cwd())).toBe(false);
+    for (const file of assets) {
+      expect((await readFile(join(root, ".codex-helper-backup", file))).equals(await readFile(join(currentUpstream!, file)))).toBe(true);
+    }
+    const host = await readFile(join(root, provider), "utf8");
+    const setup = 'require("./codex-helper-bridge.cjs").install(H,Rr,e);let te=new Y$(H,q);';
+    const start = host.indexOf(setup);
+    expect(start).toBeGreaterThan(0);
+    expect(start).toBeLessThan(host.indexOf("registerWebviewViewProvider(Hy.viewType,H", start));
+    const installed = vi.fn();
+    const bindings = { H: {}, Rr: {}, e: { subscriptions: [] }, Y$: class {}, q: {}, require: () => ({ install: installed }) };
+    runInNewContext(setup, bindings);
+    expect(installed).toHaveBeenCalledExactlyOnceWith(bindings.H, bindings.Rr, bindings.e);
+
+    const busText = await readFile(join(root, currentBus), "utf8");
+    const installStart = busText.indexOf("function xg(){");
+    const installEnd = busText.indexOf("function Glt(", installStart);
+    const messageStart = busText.indexOf("deliverOrBufferMessage(e){");
+    const messageEnd = busText.indexOf("handleMessage(e){", messageStart);
+    const router = await readFile(join(root, currentRouter), "utf8");
+    const routerStart = router.indexOf("function xJ(){");
+    const routerEnd = router.indexOf("function JYt(){", routerStart);
+    expect(installStart).toBeGreaterThan(0);
+    expect(messageStart).toBeGreaterThan(0);
+    expect(routerStart).toBeGreaterThan(0);
+    expect(installEnd).toBeGreaterThan(installStart);
+    expect(messageEnd).toBeGreaterThan(messageStart);
+    expect(routerEnd).toBeGreaterThan(routerStart);
+
+    const postMessage = vi.fn();
+    const passThrough = vi.fn();
+    const pathname = "/local/00000000-0000-0000-0000-000000000001";
+    let composer = false;
+    const webview = {
+      acquireVsCodeApi: () => ({ postMessage }),
+      e: (callback: () => void) => callback,
+      document: { hidden: false, querySelectorAll: (selector: string) => [{ getClientRects: () => selector === "button" || composer ? [{}] : [] }] },
+      AJ: { useContext: () => ({ location: { pathname } }) }, rY: {}, qq: vi.fn(), bJ: () => true,
+      queueMicrotask: (callback: () => void) => callback(),
+      out: new Set<string>(), passThrough,
+    };
+    const delivery = busText.slice(messageStart, messageEnd);
+    const initialize = busText.slice(installStart, installEnd);
+    const routeFunction = router.slice(routerStart, routerEnd);
+    runInNewContext("var bg; " + initialize + "xg(); " + routeFunction + "xJ(); globalThis.bus = new class {hostMessageInterceptors=new Set; " + delivery + "deliverMessage(type,message){passThrough(type,message)}};", webview);
+    expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ path: pathname, shellReady: true, composerReady: false }));
+    composer = true;
+    runInNewContext('bus.deliverOrBufferMessage({type:"codex-helper-probe",requestId:"after-mount"});', webview);
+    expect(postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ path: pathname, requestId: "after-mount", composerReady: true }));
+    runInNewContext('bus.deliverOrBufferMessage({type:"official-message"});', webview);
+    expect(passThrough).toHaveBeenCalledWith("official-message", { type: "official-message" });
+  } finally {
+    const target = await realpath(root);
+    if (!target.startsWith(join(await realpath(workspace), "bridge-current-"))) throw new Error("Unsafe bridge test cleanup target");
+    await rm(target, { recursive: true, force: true });
+  }
+}, 60_000);

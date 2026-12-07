@@ -7,6 +7,7 @@ import { z } from "zod";
 import { AgentStore } from "./store";
 import { AgentRunner } from "./runner";
 import { ClaudeAdapter } from "./adapters/claude";
+import { ClaudeCageAdapter } from "./adapters/claudeCage";
 import { CodexAdapter } from "./adapters/codex";
 import { GrokAdapter } from "./adapters/grok";
 import { AntigravityAdapter } from "./adapters/antigravity";
@@ -19,7 +20,7 @@ export interface HostOptions {
   /** 私有协作数据目录。 */ directory: string;
   /** 当前 bundle 内容指纹，防止连接旧宿主。 */ build: string;
   /** 无连接且无运行时的退出毫秒数，默认五分钟。 */ idleMs?: number;
-  /** 工具适配边界，默认使用本机原生工具。 */ adapters?: Record<ToolId, WorkerAdapter>;
+  /** 工具适配边界，默认使用本机原生工具。 */ adapters?: Partial<Record<ToolId, WorkerAdapter>>;
 }
 export interface HostControl { /** 明确停止空闲宿主；活动任务时拒绝。 */ close(): Promise<void>; /** 持有的执行器。 */ runner: AgentRunner }
 const rootSchema = z.object({ root: z.string().min(1) }).strict();
@@ -29,7 +30,7 @@ export async function startAgentHost(options: HostOptions): Promise<HostControl>
   const token = await localToken(options.directory, true);
   if (!token) {throw new Error("本机连接初始化失败。");}
   const store = new AgentStore(options.directory);
-  const adapters = options.adapters ?? { claude: new ClaudeAdapter(), codex: new CodexAdapter(), grok: new GrokAdapter(), antigravity: new AntigravityAdapter() };
+  const adapters: Record<ToolId, WorkerAdapter> = { claude: new ClaudeAdapter(), "claude-cage": new ClaudeCageAdapter(), codex: new CodexAdapter(), grok: new GrokAdapter(), antigravity: new AntigravityAdapter(), ...options.adapters };
   const runner = new AgentRunner(store, adapters);
   const sockets = new Set<Socket>();
   let closed = false, lastUsed = Date.now();

@@ -1,10 +1,12 @@
 import * as vscode from "vscode";
 import { watchOfficialUpdates } from "./officialUpdates";
+import { openHistoryEditor, recentSessions } from "./sessions";
 import { Runtime } from "./runtime";
 import { Panel } from "./panel";
 import { quotaStatus } from "./status";
 import { disposeNativeCodexSessionStatus } from "./services/codexNativeSessionStatus";
 import { createAgents } from "./agents/bootstrap";
+import { inspectPreviousWindow } from "./windowCheckpoint";
 
 /** 当前实例只在当前扩展宿主内存在。 */
 let runtime: Runtime | undefined;
@@ -14,9 +16,13 @@ export async function activate(
   context: vscode.ExtensionContext,
 ): Promise<Runtime> {
   const agents = createAgents(context);
-  runtime = new Runtime(context, agents.client);
+  const log = vscode.window.createOutputChannel("AI账号助手", {log: true});
+  context.subscriptions.push(log);
+  runtime = new Runtime(context, agents.client, message => log.info(message));
   const panel = new Panel(runtime, context.extensionUri, agents.panel);
-  const officialUpdates = watchOfficialUpdates(context.extensionUri.fsPath, message => runtime?.notice(message));
+  const officialUpdates = watchOfficialUpdates(context.extensionUri.fsPath,
+    message => { log.info(message); runtime?.notice(message); },
+    available => vscode.commands.executeCommand("setContext", "codexAccountHelper.nativeHistory", available));
   context.subscriptions.push({ dispose: () => agents.client.dispose() });
   context.subscriptions.push(runtime, panel, officialUpdates);
   const command = (
@@ -41,6 +47,15 @@ export async function activate(
     );
   };
   command("open", () => panel.show());
+  command("history", async () => {
+    const choices = (await recentSessions()).map(({ id, title }) => ({ id, label: title }));
+    if (!choices.length) {
+      await vscode.window.showInformationMessage("当前工作区没有最近的本地 Codex 对话。");
+      return;
+    }
+    const choice = await vscode.window.showQuickPick(choices, { placeHolder: "选择要打开的最近对话" });
+    if (choice) {await openHistoryEditor(choice.id, vscode.window.tabGroups.activeTabGroup.viewColumn);}
+  });
   command("collaboration", () => panel.show("team"));
   command("installBridge", async () => {
     await officialUpdates.check();
@@ -79,7 +94,7 @@ export async function activate(
   bar.name = "Codex 当前账号额度";
   bar.text = "$(pulse) 额度加载中…";
   bar.command = "codexAccountHelper.open";
-  bar.tooltip = "打开 Codex 账号助手";
+  bar.tooltip = "打开 AI账号助手";
   let revision = 0;
   const updateBar = async (): Promise<void> => {
     const current = ++revision;
@@ -113,6 +128,9 @@ export async function activate(
   context.subscriptions.push(bar);
   await officialUpdates.ready;
   await runtime.start();
+  void inspectPreviousWindow(context, runtime.store, log).catch(() => {
+    log.warn("上次启动的窗口断点未能核对。");
+  });
   await updateBar();
   return runtime;
 }

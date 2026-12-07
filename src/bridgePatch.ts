@@ -1,20 +1,27 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readFile, writeFile, mkdir, rename, rm } from "node:fs/promises";
+import { readFile, readdir, realpath, writeFile, mkdir, rename, rm } from "node:fs/promises";
 import { join, dirname } from "node:path";
-import { rspackPatches, rspackVersion } from "./rspackBridge";
+import { tmpdir } from "node:os";
+import { withLock } from "./coordination";
+import { routeReporter, rspackPatches, rspackVersion } from "./rspackBridge";
 import { record } from "./models";
 
-/** 固定版本已审查的注入点，不匹配时停止，不猜测新版本内部结构。 */
-/** 已逐项审查原生桥接的官方版本；历史独立适配不依赖此版本号。 */
-export const officialBridgeVersion = "26.1111.21308";
-
-const patches: {
+interface BridgePatch {
   path: string;
   sha256: string;
   anchor: string;
   replacement: string;
   additionalPatches?: { anchor: string; replacement: string }[];
-}[] = [
+}
+
+
+/** Handle probes before delivering ordinary official messages. */
+function withRouteProbe(anchor: string, message: string): string {
+  return anchor + 'if(' + message + '?.type==="codex-helper-probe"){globalThis.__codexHelperReportRoute?.(globalThis.__codexHelperLastRoute,' + message + '.requestId);return;}';
+}
+
+/** Older reviewed vendor build retained for installations on that release. */
+const legacyPatches: BridgePatch[] = [
   {
     path: "out/extension.js",
     sha256: "aa93a1b5aaa79746f3b583133355c659a0f059ff98d1956adf9da0e4afbcf817",
@@ -29,10 +36,10 @@ const patches: {
     path: "webview/assets/app-initial-4f253310bfcc.js",
     sha256: "d194a520632b7272edb4e67acc25f0ffa31662b20a99919ccebba09299320fb3",
     anchor: "ug=acquireVsCodeApi()",
-    replacement: "ug=acquireVsCodeApi(),globalThis.__codexHelperReportRoute=(path,requestId)=>{if(typeof path!==\"string\")return;path=/^\\/(?:local\\/[a-f0-9-]{36}|first-run|extension\\/panel\\/new)?$/i.test(path)?path:\"/\";if(!requestId&&globalThis.__codexHelperLastRoute===path)return;globalThis.__codexHelperLastRoute=path;ug.postMessage({type:\"codex-helper-view-route\",path,requestId,visible:!document.hidden,shellReady:[...document.querySelectorAll(\"button\")].some(el=>el.getClientRects().length>0),composerReady:[...document.querySelectorAll('.ProseMirror[contenteditable=\"true\"],textarea:not([disabled])')].some(el=>el.getClientRects().length>0)})}",
+    replacement: routeReporter("ug"),
     additionalPatches: [{
       anchor: "deliverOrBufferMessage(e){",
-      replacement: 'deliverOrBufferMessage(e){if(e?.type==="codex-helper-probe"){globalThis.__codexHelperReportRoute?.(globalThis.__codexHelperLastRoute,e.requestId);return;}',
+      replacement: withRouteProbe("deliverOrBufferMessage(e){", "e"),
     }],
   },
   {
@@ -53,6 +60,134 @@ const patches: {
     }],
   },
 ];
+
+/** Windows x64 vendor build reviewed against the installed release artifacts. */
+const currentPatches: BridgePatch[] = [
+  {
+    path: "out/extension.js",
+    sha256: "aa08689ac78ced0ea47ed11a6af67a62a9997963991a1cfaa65ea1fabaca726d",
+    anchor: "let te=new Y$(H,q);",
+    replacement: "require(\"./codex-helper-bridge.cjs\").install(H,Rr,e);let te=new Y$(H,q);",
+    additionalPatches: [{
+      anchor: "let s=new P$(l=>{this.logger.error(\"Webview renderer did not become ready\",{safe:{stage:\"renderer\",reason:\"renderer_ready_timeout\",role:r,extensionVersion:this.extensionVersion,...l},sensitive:{}}),t.html=`<!doctype html>\n<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none';\" />\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />\n    <title>Codex could not start</title>\n  </head>\n  <body>\n    <h1>Codex could not start</h1>\n    <p>The extension could not start its user interface.</p>\n  </body>\n</html>`,St.window.showErrorMessage(\"Codex could not start its user interface.\")});",
+      replacement: "let s=new P$(l=>{this.logger.error(\"Webview renderer startup is slow; retaining live page\",{safe:{stage:\"renderer\",reason:\"renderer_ready_timeout\",role:r,extensionVersion:this.extensionVersion,...l},sensitive:{}})});",
+    }],
+  },
+  {
+    path: "webview/assets/app-initial-83cfc9b74f22.js",
+    sha256: "01d9e4b52f4d4d4b610af97a92899db2b198ce8825cf3341dbe5739ab414b8a6",
+    anchor: "bg=acquireVsCodeApi()",
+    replacement: routeReporter("bg"),
+    additionalPatches: [{
+      anchor: "deliverOrBufferMessage(e){",
+      replacement: withRouteProbe("deliverOrBufferMessage(e){", "e"),
+    }],
+  },
+  {
+    path: "webview/assets/app-initial-30fc13281a3b.js",
+    sha256: "b5fc78710228dcb18e3fa96674829e6f07175d1ff8fb72b71c642f0494f37055",
+    anchor: "function xJ(){return qq(bJ(),`useLocation() may be used only in the context of a <Router> component.`),AJ.useContext(rY).location}",
+    replacement: "function xJ(){qq(bJ(),`useLocation() may be used only in the context of a <Router> component.`);let location=AJ.useContext(rY).location;queueMicrotask(()=>globalThis.__codexHelperReportRoute?.(location.pathname));return location;}",
+  },
+];
+
+const patchesByVersion = new Map<string, readonly BridgePatch[]>([
+  ["26.1111.21308", legacyPatches],
+  ["26.1117.41037", currentPatches],
+  [rspackVersion, rspackPatches],
+]);
+
+
+const identifier = "[A-Za-z_$][\\w$]*";
+
+/** Match the primary native view registration and verify it uses the matching provider and activation context. */
+function discoverHost(text: string, version: string): BridgePatch {
+  const registration = new RegExp("(" + identifier + ")\\.window\\.registerWebviewViewProvider\\((" + identifier + ")\\.viewType,(" + identifier + "),\\{webviewOptions:\\{retainContextWhenHidden:!0\\}\\}\\)", "g");
+  const views = [...text.matchAll(registration)];
+  const methods = ["resolveWebviewView", "resolveCustomEditor", "handleMessage", "removePanel", "getWebviewForPanel",
+    "postMessageToWebview", "sendMessageToPanel", "getAuthStatus", "registerProvider", "sendRequest"];
+  if (views.length !== 1 || methods.some(method => !text.includes(method + "("))) {
+    throw new Error("官方 Codex " + version + " 的侧边栏接口已变化，未安装页面适配。");
+  }
+  const [anchor, api, providerClass, provider] = views[0]!;
+  const beforeRegistration = text.slice(0, views[0]!.index);
+  const constructors = [...beforeRegistration.matchAll(new RegExp("(?<![\\w$.])(" + identifier + ")=new (" + identifier + ")\\((" + identifier + ")\\.extensionUri,", "g"))]
+    .filter(match => match[1] === provider && match[2] === providerClass);
+  const context = constructors[0]?.[3];
+  const constructorAt = constructors[0]?.index ?? 0;
+  const beforeConstructor = beforeRegistration.slice(Math.max(0, constructorAt - 16_384), constructorAt);
+  const activations = [...beforeConstructor.matchAll(new RegExp("async function " + identifier + "\\((" + identifier + ")\\)\\{(?:const|let|var)\\{subscriptions:" + identifier + "\\}=(" + identifier + ");", "g"))]
+    .filter(match => match[1] === context && match[2] === context);
+  if (constructors.length !== 1 || !context || activations.length !== 1
+    || !text.includes(api + ".window.registerCustomEditorProvider(" + providerClass + ".customEditorViewType," + provider + ",")) {
+    throw new Error("官方 Codex " + version + " 的侧边栏绑定无法唯一确认，未安装页面适配。");
+  }
+  return {
+    path: "out/extension.js", sha256: hash(text), anchor,
+    replacement: '(require("./codex-helper-bridge.cjs").install(' + provider + "," + api + "," + context + ",true)," + anchor + ")",
+  };
+}
+
+/** Read the immutable input used for discovery, including backups from a prior install of the same files. */
+async function discoverySource(root: string, file: string): Promise<string> {
+  try {
+    return await readFile(join(root, ".codex-helper-backup", file), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {throw error;}
+    return readFile(join(root, file), "utf8");
+  }
+}
+
+/** Build edits only when each known integration point occurs in exactly one place. Missing or ambiguous structures are errors. */
+async function discoverOfficialBridge(root: string, version: string): Promise<BridgePatch[]> {
+  const hostSource = await discoverySource(root, "out/extension.js");
+  // 官方经常只更新 CLI 或其他资源。前端文件相同时沿用已核验的适配。
+  const knownHost = rspackPatches.find(patch => patch.path === "out/extension.js" && patch.sha256 === hash(hostSource));
+  const host = knownHost ?? discoverHost(hostSource, version);
+  const reviewedAssets = rspackPatches.filter(patch => patch.path !== "out/extension.js");
+  try {
+    const matches = await Promise.all(reviewedAssets.map(async patch =>
+      hash(await discoverySource(root, patch.path)) === patch.sha256));
+    if (matches.every(Boolean)) {return [...reviewedAssets, host];}
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {throw error;}
+  }
+  const assetDir = "webview/assets";
+  const assets = await readdir(join(root, assetDir), { withFileTypes: true });
+  const buses: BridgePatch[] = [];
+  const routers: BridgePatch[] = [];
+  const receiver = new RegExp("deliverOrBufferMessage\\((" + identifier + ")\\)\\{(?=for\\(let\\{intercept:)", "g");
+  const location = new RegExp("(function " + identifier + "\\(\\)\\{)return (" + identifier +
+    "\\(" + identifier + "\\(\\),[\"\x60]useLocation\\(\\) may be used only in the context of a <Router> component\\.[\"\x60]\\)),(" +
+    identifier + "\\.useContext\\(" + identifier + "\\)\\.location)\\}", "g");
+  const files = assets.filter(entry => entry.isFile() && /^app-initial-[a-f0-9]+\.js$/.test(entry.name))
+    .map(entry => assetDir + "/" + entry.name);
+  for (const file of files) {
+    const text = await discoverySource(root, file);
+    if (text.includes("=acquireVsCodeApi()") && text.includes("deliverOrBufferMessage(")) {
+      const bindings = [...text.matchAll(new RegExp("(?<![\\w$.])(" + identifier + ")=acquireVsCodeApi\\(\\)", "g"))];
+      const deliveries = [...text.matchAll(receiver)];
+      const api = bindings[0]?.[1];
+      if (bindings.length !== 1 || deliveries.length !== 1 || !api || !text.includes(api + ".postMessage(")) {
+        throw new Error("官方 Codex " + version + " 的页面消息入口无法唯一确认，未安装页面适配。");
+      }
+      const [anchor, message] = deliveries[0]!;
+      buses.push({ path: file, sha256: hash(text), anchor: bindings[0]![0],
+        replacement: routeReporter(api),
+        additionalPatches: [{ anchor, replacement: withRouteProbe(anchor, message!) }] });
+    }
+    for (const [anchor, start, guard, lookup] of text.matchAll(location)) {
+      routers.push({ path: file, sha256: hash(text), anchor,
+        replacement: start! + guard! + ";let location=" + lookup! +
+          ";queueMicrotask(()=>globalThis.__codexHelperReportRoute?.(location.pathname));return location;}" });
+    }
+  }
+  if (buses.length !== 1 || routers.length !== 1 || buses[0]!.path === routers[0]!.path) {
+    throw new Error("官方 Codex " + version + " 的页面消息或路由无法唯一确认，未安装页面适配。");
+  }
+  return [buses[0]!, routers[0]!, host];
+}
+
 /** 文件哈希；输入原始 UTF-8 文本；返回 SHA256；不抛约定异常。 */
 function hash(text: string): string {
   return createHash("sha256").update(text).digest("hex");
@@ -70,10 +205,10 @@ export function patchVerifiedText(
   if (text.split(anchor).length !== 2) {
     throw new Error("官方 Codex 注入点不唯一，未修改。");
   }
-  return text.replace(anchor, replacement);
+  return text.replace(anchor, () => replacement);
 }
 /** 生成一个已验证文件的全部适配；输入原文及固定注入定义；返回新文；校验/唯一性失败抛 Error。 */
-function patchedFile(text: string, patch: (typeof patches)[number]): string {
+function patchedFile(text: string, patch: BridgePatch): string {
   let next = patchVerifiedText(
     text,
     patch.sha256,
@@ -84,7 +219,7 @@ function patchedFile(text: string, patch: (typeof patches)[number]): string {
     if (next.split(additional.anchor).length !== 2) {
       throw new Error("官方 Codex 消息适配注入点不唯一。");
     }
-    next = next.replace(additional.anchor, additional.replacement);
+    next = next.replace(additional.anchor, () => additional.replacement);
   }
   return next;
 }
@@ -99,20 +234,29 @@ async function atomicText(path: string, text: string): Promise<void> {
     await rm(temp, { force: true });
   }
 }
-/** 安装固定官方版本的本机路由桥接；输入官方根和助手根目录；返回是否新安装；未知版本/用户改动/读写错误传播，写入失败尝试恢复原文件。 */
+/** 安装本机路由桥接；输入官方根和助手根目录；返回是否新安装；接口不匹配、文件改动或读写失败时抛错，写入失败尝试恢复原文件。 */
 export async function installOfficialBridge(
   officialRoot: string,
   helperRoot: string,
 ): Promise<boolean> {
+  const root = await realpath(officialRoot);
+  const key = process.platform === "win32" ? root.toLowerCase() : root;
+  return withLock(join(tmpdir(), "codex-account-helper-patch-locks"), key, () => installBridgeFiles(root, helperRoot));
+}
+
+/** Validate every source first, then back up and replace only the reviewed integration points. */
+async function installBridgeFiles(officialRoot: string, helperRoot: string): Promise<boolean> {
   const pkg = record(
     JSON.parse(
       await readFile(join(officialRoot, "package.json"), "utf8"),
     ) as unknown,
   );
   const version = pkg?.["version"];
-  if (version !== officialBridgeVersion && version !== rspackVersion) {
-    throw new Error("当前官方 Codex 版本尚未适配侧边栏恢复，未修改官方文件。");
+  if (pkg?.["name"] !== "chatgpt" || pkg["publisher"] !== "openai" || pkg["main"] !== "./out/extension.js"
+    || typeof version !== "string" || !/^\d+\.\d+\.\d+$/.test(version)) {
+    throw new Error("目标目录不是可验证的官方 Codex 版本，未修改官方文件。");
   }
+  const patches = patchesByVersion.get(version) ?? await discoverOfficialBridge(officialRoot, version);
   const source = await readFile(
     join(helperRoot, "media", "official-bridge.cjs"),
     "utf8",
@@ -123,7 +267,7 @@ export async function installOfficialBridge(
     next: string;
     relative: string;
   }[] = [];
-  for (const patch of version === rspackVersion ? rspackPatches : patches) {
+  for (const patch of patches) {
     const file = join(officialRoot, patch.path);
     const old = await readFile(file, "utf8");
     const backup = join(officialRoot, ".codex-helper-backup", patch.path);
@@ -170,6 +314,9 @@ export async function installOfficialBridge(
   try {
     await atomicText(target, source);
     for (const item of originals) {
+      const latest = await readFile(item.file, "utf8");
+      if (latest === item.next) {continue;}
+      if (latest !== item.old) {throw new Error("官方 Codex 文件在适配期间变化，已停止写入。");}
       await atomicText(item.file, item.next);
       written.push(item);
     }

@@ -9,6 +9,7 @@ const ports = vi.hoisted(() => ({
   cancel: vi.fn(async () => {}),
   write: vi.fn(async () => {}),
   snapshot: vi.fn(async () => []),
+  trace: vi.fn(),
 }));
 vi.mock("../src/bridge", () => ({ bridgeViews: ports.snapshot, refreshOfficialAuth: async () => {} }));
 vi.mock("vscode", () => ({
@@ -54,7 +55,7 @@ function instance(jobs?: {prepareCodexAuthSwitch(home:string):Promise<{id:string
     logUri: { fsPath: "C:/logs/window1/exthost/helper" },
     workspaceState: { update: async () => {} },
     subscriptions: [],
-  } as unknown as vscode.ExtensionContext,jobs);
+  } as unknown as vscode.ExtensionContext,jobs,ports.trace);
   vi.spyOn(runtime.store, "state").mockResolvedValue({
     accounts: [],
     generation: "new",
@@ -76,6 +77,20 @@ beforeEach(() => {
     ports.pending = false;
   });
 });
+it.each([[undefined, "手动切换"], ["new", "自动切换"]] as const)(
+  "任务核对失败时记录触发方式和中断步骤，不记录凭据或错误正文 %s", async (expected, source) => {
+    ports.inUse = true;
+    const runtime = instance();
+    vi.mocked(runtime.recovery.prepareReload).mockRejectedValue(new Error("private fixture text"));
+    try {
+      await expect(runtime.switchAccount(target.account.id, expected)).rejects.toThrow("private fixture text");
+      expect(ports.trace.mock.calls.map(([message]) => message)).toEqual([
+        `${source}开始。`, `${source}已保存原页面，开始核对原任务。`, `${source}失败，最后一步为“核对并保存原任务”。`,
+      ]);
+      expect(ports.write).not.toHaveBeenCalled();
+    } finally {runtime.dispose();}
+  },
+);
 it("侧栏桥接缺失时，手动切号在写入认证和切换标记前失败", async () => {
   const runtime = instance();
   const update = vi.spyOn(runtime.store, "update").mockResolvedValue();

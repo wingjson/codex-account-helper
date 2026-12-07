@@ -14,7 +14,7 @@ import { readNativeCodexSessionRunning, startNativeCodexSessionTurn, disposeNati
 
 const id = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb";
 let root = "", server: Server;
-let version = 13, revision = 0;
+let version = 13, revision = 0, initialStatus = "idle";
 const clients = new Set<Socket>();
 const requests: { method?: string; version?: number }[] = [];
 
@@ -38,7 +38,7 @@ beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "helper-native-status-"));
   await mkdir(join(root, "ipc"), { mode: 0o700 });
   ports.endpoint = process.platform === "win32" ? `\\\\.\\pipe\\helper-native-${randomUUID()}` : join(root, "ipc", "ipc.sock");
-  version = 13; revision = 0; requests.length = 0;
+  version = 13; revision = 0; initialStatus = "idle"; requests.length = 0;
   server = createServer(socket => {
     clients.add(socket); socket.on("close", () => clients.delete(socket));
     let buffered = Buffer.alloc(0);
@@ -51,7 +51,7 @@ beforeEach(async () => {
         };
         buffered = buffered.subarray(4 + length);
         if (message.method === "initialize") send(socket, { type: "response", method: "initialize", result: { clientId: "fixture-client" } });
-        else if (message.method === "thread-stream-following-changed" && message.params?.following) snapshot(socket);
+        else if (message.method === "thread-stream-following-changed" && message.params?.following) snapshot(socket, initialStatus);
         else if (message.method === "thread-follower-start-turn") {
           requests.push(message);
           send(socket, { type: "response", requestId: message.requestId, resultType: "success", result: { result: { turn: { id: "accepted-summary" } } } });
@@ -80,6 +80,20 @@ it("reads the installed official v13 idle/active states and submits a summary th
   expect(accepted).toHaveBeenCalledExactlyOnceWith("accepted-summary");
   expect(requests).toHaveLength(1);
   expect(requests[0]).toMatchObject({ method: "thread-follower-start-turn", version: 2 });
+});
+
+it("distinguishes a loading native owner from a request whose result is unknown", async () => {
+  initialStatus = "notLoaded";
+  expect(await readNativeCodexSessionRunning(root, id)).toBe(false);
+  await expect(startNativeCodexSessionTurn(root, id, { threadId: id })).rejects.toMatchObject({ name: "NativeTurnNotSent" });
+  expect(requests).toHaveLength(0);
+  for (const socket of clients) patchStatus(socket, "idle");
+  const accepted = vi.fn();
+  await vi.waitFor(async () => {
+    expect(await startNativeCodexSessionTurn(root, id, { threadId: id }, undefined, accepted)).toBe(true);
+  });
+  expect(accepted).toHaveBeenCalledExactlyOnceWith("accepted-summary");
+  expect(requests).toHaveLength(1);
 });
 
 it.each([11, 14])("keeps unreviewed stream version %s unknown and sends no turn", async streamVersion => {

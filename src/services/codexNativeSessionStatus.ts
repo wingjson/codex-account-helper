@@ -7,6 +7,11 @@ import { recordNativeSessionStatus } from "./sessionRecording";
 import { normalizeNativePath } from "../utils/nativePaths";
 import { waitWithin } from "../utils/concurrency";
 
+/** 原生连接在提交前拒绝请求，官方尚未收到轮次。 */
+export class NativeTurnNotSent extends Error {
+  override name = "NativeTurnNotSent";
+}
+
 type Observation = {
   home: string;
   canonicalHome: string;
@@ -585,7 +590,12 @@ async function requestNativeOwner(
   params: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<NativeMessage | undefined> {
-  const running = await readNativeCodexSessionRunning(home, id, signal);
+  let running: boolean | undefined;
+  try {running = await readNativeCodexSessionRunning(home, id, signal);}
+  catch (error) {
+    signal?.throwIfAborted();
+    throw new NativeTurnNotSent(error instanceof Error ? error.message : "无法读取原会话状态。", { cause: error });
+  }
   signal?.throwIfAborted();
   const entry = observations.get(`${path.resolve(home)}:${id}`);
   if (!entry?.owner || running === undefined || !socket?.writable) {
@@ -596,7 +606,10 @@ async function requestNativeOwner(
     1000,
     "官方 Codex 本机存储未响应。",
     signal,
-  );
+  ).catch((error: unknown) => {
+    signal?.throwIfAborted();
+    throw new NativeTurnNotSent(error instanceof Error ? error.message : "官方 Codex 本机存储未响应。", { cause: error });
+  });
   if (
     path.resolve(normalizeNativePath(canonicalHome)) !== entry.canonicalHome
   ) {
@@ -608,13 +621,13 @@ async function requestNativeOwner(
     return undefined;
   }
   if (method === "thread-follower-start-turn" && !entry.ready) {
-    throw new Error("原会话仍在加载，请等加载完成后重试。");
+    throw new NativeTurnNotSent("原会话仍在加载，请等加载完成后重试。");
   }
   if (method === "thread-follower-start-turn" && entry.running) {
-    throw new Error("原任务正在运行，不会重复发送继续。");
+    throw new NativeTurnNotSent("原任务正在运行，不会重复发送继续。");
   }
   if (requests.size >= 32 || socket.writableLength > 4 * 1024 * 1024) {
-    throw new Error("官方运行窗口的请求队列已满，请稍后重试。");
+    throw new NativeTurnNotSent("官方运行窗口的请求队列已满，请稍后重试。");
   }
   const requestId = randomUUID();
   return new Promise<NativeMessage>((resolve, reject) => {

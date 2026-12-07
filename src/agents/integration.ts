@@ -9,7 +9,7 @@ import { configureTeamToolApproval } from "./approval";
 const start = "<!-- codex-account-helper:team:start -->";
 const end = "<!-- codex-account-helper:team:end -->";
 const ownedSkill = "<!-- codex-account-helper:managed-team-skill -->";
-const block = `${start}\n## Codex 可配置协作\n每个新的编程需求先读取 codex_team MCP 的 get_project_config（当前项目根目录）。\n当前官方 Codex 始终总体规划、反审意见、定稿和最终验收；小任务直接完成，大功能或跨模块设计按需只读规划互审，定稿后再执行、代码审查和有界返工。\n使用本项目 .agents/skills/codex-team/SKILL.md；用户本次指示优先，不写死厂商职责，不要求用户逐步交接。\n新增接口、字段、表、配置或跨模块调用必须有当前需求依据；先验证复用，确需修改他人业务代码时先说明原因、影响和验证方式。\n互审任务创建时设置 planReview:true，使用 planReviewer 只读审查；主 Codex 核对意见后调用 finalize_plan，再派发 executor。默认一轮，最多两轮，不启用所有任务互审。\n验收检查本次完整实际差异与职责边界，保留已有未提交修改；task.scope 不等于文件系统写权限白名单。\n保留 taskId/runId/stepKey；断连先查原任务，不重复提交，不新建任务绕过上限。主 Codex 在委派写入时不要同时改同一工作树。\n作为委派 worker 时不要再次调用调度器。项目未启用、权限阻塞或结果未知时不强行派发。\n${end}`;
+const block = `${start}\n## AI账号助手可配置协作\n每个新的编程需求先读取 codex_team MCP 的 get_project_config（当前项目根目录）。\n读取 settings.coordinator 选择总负责人；空值沿用当前对话。所选总负责人负责总体规划、反审意见、定稿和最终验收；小任务直接完成，大功能或跨模块设计按需只读规划互审，定稿后再执行、代码审查和有界返工。\n使用本项目 .agents/skills/codex-team/SKILL.md；用户本次指示优先，不写死厂商职责，不要求用户逐步交接。\n新增接口、字段、表、配置或跨模块调用必须有当前需求依据；先验证复用，确需修改他人业务代码时先说明原因、影响和验证方式。\n互审任务创建时设置 planReview:true，按 task.planReviewRoles 依次只读审查（旧任务使用 planReviewer）；总负责人汇总意见后调用 finalize_plan，再派发 executor。最多两次，不启用所有任务互审。\n使用 Claude Cage 时，由所选 Codex 或 Antigravity 先润色台湾日常口吻的繁体中文脱敏摘要，宿主复查后发送，省略用户位置、时区、身份及本机信息。向用户汇报统一用简体中文。\n验收检查本次完整实际差异与职责边界，保留已有未提交修改；task.scope 不等于文件系统写权限白名单。\n保留 taskId/runId/stepKey；断连先查原任务，不重复提交，不新建任务绕过上限。当前对话在委派写入时不要同时改同一工作树。\n作为委派 worker 时不要再次调用调度器。项目未启用、权限阻塞或结果未知时不强行派发。\n${end}`;
 export interface FileChange { /** 目标路径及精确前后内容；空值表示不存在。 */ path: string; before: string | null; after: string | null }
 
 /** 读取可能不存在的文本；输入路径；返回正文或空值；权限等其他错误传播。 */

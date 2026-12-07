@@ -2,7 +2,7 @@ import { StringDecoder } from "node:string_decoder";
 import { record } from "../models";
 import { checkExecutable, launch, stopProcess, type Launcher } from "./adapters/process";
 
-/** 通过官方配置 RPC 授权本助手派发和主 Codex 定稿两项固定工具；输入 Codex/项目/可测试进程边界；无返回；任一配置被拒绝、启动或停止未核实时抛 Error。 */
+/** 通过官方配置 RPC 授权本助手派发和总负责人 定稿两项固定工具；输入 Codex/项目/可测试进程边界；无返回；任一配置被拒绝、启动或停止未核实时抛 Error。 */
 export async function configureTeamToolApproval(codex: string, root: string, launcher: Launcher = launch): Promise<void> {
   await checkExecutable(codex);
   const child = launcher(codex, ["app-server", "--stdio"], { cwd: root, windowsHide: true, detached: true });

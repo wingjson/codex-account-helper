@@ -22,6 +22,86 @@ async function setup(){
  return {window,messages,element,deliver,change,state};
 }
 describe('real collaboration form script',()=>{
+ it('restores and saves any coordinator together with a Codex or Antigravity Cage editor',async()=>{
+  const {messages,element,deliver,change,state}=await setup();element('tab-team').click();
+  const saved=state();Object.assign(saved.paths,{antigravity:'C:/native/agy.exe','claude-cage':'C:/native/cage.exe'});
+  Object.assign(saved.config.settings,{coordinator:{tool:'grok',model:'grok-4.7',effort:'high',instructions:'负责方案与验收'},cageEditor:{tool:'antigravity',model:'neon',effort:'high',instructions:''}});
+  deliver(saved);
+  const coordinator=element('team-coordinator-tool') as HTMLSelectElement;
+  expect(Array.from(coordinator.options).map(option=>option.value)).toEqual(['','codex','grok','antigravity','claude','claude-cage']);
+  expect(coordinator.value).toBe('grok');
+  expect(Array.from((element('team-cageEditor-tool') as HTMLSelectElement).options).map(option=>option.value)).toEqual(['','codex','antigravity']);
+  const probe=messages.find(x=>x.type==='team_capabilities'&&x.tool==='antigravity')!;
+  deliver({type:'team_capabilities',requestId:probe.requestId,capabilities:{models:[{id:'claude-opus-fixture',efforts:['high']},{id:'neon',efforts:['high']}],detail:'fixture'}});
+  expect(Array.from((element('team-cageEditor-models') as HTMLSelectElement).options).map(option=>option.value)).toEqual(['','claude-opus-fixture','neon']);
+  change('team-coordinator-tool','claude-cage');element('team-save').click();
+  expect(messages.findLast(x=>x.type==='team_save')).toMatchObject({settings:{coordinator:{tool:'claude-cage',model:null},cageEditor:{tool:'antigravity',model:'neon',effort:'high'},executor:{tool:'codex',model:'gpt-6.1-sol'}}});
+ });
+
+ it('offers all native models and allows the tool default for the Antigravity Cage editor',async()=>{
+  const {messages,element,deliver,change,state}=await setup();element('tab-team').click();
+  const saved=state();Object.assign(saved.paths,{antigravity:'C:/native/agy.exe'});deliver(saved);
+  change('team-cageEditor-tool','antigravity');
+  const probe=messages.findLast(message=>message.type==='team_capabilities'&&message.tool==='antigravity')!;
+  expect((element('team-cageEditor-model') as HTMLInputElement).value).toBe('');
+  deliver({type:'team_capabilities',requestId:probe.requestId,capabilities:{defaultModel:'gemini-4-neon',models:[
+    {id:'gemini-4-carbon',efforts:['high']},{id:'gemini-4-neon',efforts:['medium','high']},{id:'gemini-pro-orchestrator-neon',efforts:[]},
+  ]}});
+  const options=element('team-cageEditor-models') as HTMLSelectElement;
+  expect(Array.from(options.options, option=>option.value)).toEqual(['','gemini-4-carbon','gemini-4-neon','gemini-pro-orchestrator-neon']);
+  element('team-save').click();
+  expect(messages.findLast(x=>x.type==='team_save')).toMatchObject({settings:{cageEditor:{tool:'antigravity',model:null,effort:null}}});
+  deliver({...saved,type:'team_saved',config:{...saved.config,revision:2,settings:{...saved.config.settings,cageEditor:{tool:'antigravity',model:null,effort:null,instructions:''}}}});
+  change('team-cageEditor-models','gemini-4-carbon');
+  change('team-cageEditor-effort','high');
+  element('team-save').click();
+  expect(messages.findLast(x=>x.type==='team_save')).toMatchObject({settings:{coordinator:null,cageEditor:{tool:'antigravity',model:'gemini-4-carbon',effort:'high'}}});
+ });
+
+ it('matches an Antigravity reviewer to its native high effort after loading or retrying',async()=>{
+  const {messages,element,deliver,state}=await setup();element('tab-team').click();
+  const saved=state();Object.assign(saved.paths,{antigravity:'C:/native/agy.exe'});
+  saved.config.settings.reviewer={tool:'antigravity',model:'gemini-4-neon-high',effort:'high',instructions:''};
+  deliver(saved);
+  const effort=element('team-reviewer-effort') as HTMLSelectElement;
+  const probe=()=>messages.findLast(message=>message.type==='team_capabilities'&&message.tool==='antigravity')!.requestId;
+  expect(effort.textContent).toContain('正在读取等级');
+  deliver({type:'team_capabilities',requestId:probe(),error:'fixture failure'});
+  expect(effort.textContent).toContain('读取失败');
+  element('team-refresh').click();deliver(saved);
+  deliver({type:'team_capabilities',requestId:probe(),capabilities:{defaultModel:'gemini-4-neon',models:[{id:'gemini-4-neon',efforts:['medium','high']}]}});
+  expect(effort.value).toBe('high');expect(effort.selectedOptions[0]?.textContent).toBe('high · 高');
+  expect(effort.selectedOptions[0]?.disabled).toBe(false);
+  element('team-save').click();
+  expect(messages.findLast(message=>message.type==='team_save')).toMatchObject({settings:{reviewer:{model:'gemini-4-neon',effort:'high'}}});
+ });
+
+ it('lets the user switch from saved Antigravity Opus to Neon in the full list', async () => {
+   const {messages,element,deliver,change,state}=await setup();element('tab-team').click();
+   const saved=state();
+   Object.assign(saved.paths,{antigravity:'C:/native/agy.exe'});
+   saved.config.settings.planReviewer={tool:'antigravity',model:'claude-opus-fixture',effort:'high',instructions:''};
+   deliver(saved);
+   const probe=messages.find(x=>x.type==='team_capabilities'&&x.tool==='antigravity')!;
+   deliver({type:'team_capabilities',requestId:probe.requestId,capabilities:{models:[
+     {id:'claude-opus-fixture',efforts:['high']},{id:'neon',efforts:['medium']},
+   ],detail:'fixture'}});
+   element('team-save').click();
+   deliver({...saved,type:'team_saved',config:{...saved.config,revision:2}});
+   expect((element('team-planReviewer-model') as HTMLInputElement).value).toBe('claude-opus-fixture');
+   const choices=element('team-planReviewer-models') as HTMLSelectElement;
+   expect(Array.from(choices.options).map(option=>option.value)).toEqual(['','claude-opus-fixture','neon']);
+   change('team-planReviewer-models','neon');
+   expect((element('team-planReviewer-model') as HTMLInputElement).value).toBe('neon');
+   expect((element('team-planReviewer-effort') as HTMLSelectElement).value).toBe('');
+   change('team-planReviewer-effort','medium');
+   change('team-planReviewer2-tool','claude-cage');
+   element('team-save').click();
+   expect(messages.findLast(x=>x.type==='team_save')).toMatchObject({expectedRevision:2,settings:{
+     planReviewer:{tool:'antigravity',model:'neon',effort:'medium'},planReviewer2:{tool:'claude-cage',model:null},
+   }});
+ });
+
  it('selects Antigravity with native discovered path and preserves its models and thinking level on save',async()=>{
   const {messages,element,deliver,change,state}=await setup();element('tab-team').click();
   const saved=state();Object.assign(saved.paths,{antigravity:'C:/native/agy.exe'});deliver(saved);
@@ -49,7 +129,7 @@ describe('real collaboration form script',()=>{
   element('team-save').click();
   expect(messages.findLast(x=>x.type==='team_save')).toMatchObject({settings:{planReviewer:null,reviewer:{tool:'grok',model:'code-review-model'}}});
   expect(element('team-planReviewer-capability').textContent).toContain('沿用代码审查者');
-  expect(element('team-planReviewer-capability').textContent).toContain('主 Codex 自行规划');
+  expect(element('team-planReviewer-capability').textContent).toContain('总负责人自行规划');
  });
  it('discovers planning models at the selected tool path and ignores a reply for the previous path',async()=>{
   const {messages,element,deliver,change,state}=await setup();element('tab-team').click();deliver(state());
@@ -84,9 +164,19 @@ describe('real collaboration form script',()=>{
   const {element,deliver,state}=await setup();element('tab-team').click();
   deliver({...state(),tasks:[{id:'planning-task',goal:'Review the plan',state:'active',reason:'',run:{id:'planning-run',role:'planReviewer',tool:'claude',state:'succeeded',model:'plan-model',actualModel:null,effort:null,result:''}},{id:'execution-task',goal:'Implement the plan',state:'active',reason:'',run:{id:'execution-run',role:'executor',tool:'codex',state:'running',model:'execution-model',actualModel:null,effort:null,result:''}},{id:'review-task',goal:'Review the code',state:'active',reason:'',run:{id:'review-run',role:'reviewer',tool:'grok',state:'queued',model:'review-model',actualModel:null,effort:null,result:''}}]});
   const tasks=element('team-tasks').querySelectorAll('.team-task');
-  expect(tasks[0]?.querySelector('p.hint')?.textContent).toMatch(/^规划互审 · claude/);
+  expect(tasks[0]?.querySelector('p.hint')?.textContent).toMatch(/^规划互审一 · claude/);
   expect(tasks[1]?.querySelector('p.hint')?.textContent).toMatch(/^执行 · codex/);
-  expect(tasks[2]?.querySelector('p.hint')?.textContent).toMatch(/^代码审查 · grok/);
+  expect(tasks[2]?.querySelector('p.hint')?.textContent).toMatch(/^審查者一 · grok/);
+ });
+ it('lets the second reviewer choose Cage independently of local Claude',async()=>{
+  const {messages,element,deliver,change,state}=await setup();element('tab-team').click();deliver(state());
+  change('team-executor-tool','grok');
+  change('team-reviewer-tool','claude');
+  change('team-path-claude-cage','C:/fixture/cage.exe');
+  change('team-reviewer2-tool','claude-cage');
+  expect((element('team-executor-tool') as HTMLSelectElement).querySelector('[value="claude-cage"]')).toBeNull();
+  element('team-save').click();
+  expect(messages.findLast(x=>x.type==='team_save')).toMatchObject({settings:{reviewer:{tool:'claude'},reviewer2:{tool:'claude-cage'},tools:{'claude-cage':'C:/fixture/cage.exe'}}});
  });
  it('defaults a new project to unlimited execution and persists that choice',async()=>{
   const {messages,element,deliver,change,state}=await setup();element('tab-team').click();
@@ -98,7 +188,7 @@ describe('real collaboration form script',()=>{
   const saved=state();saved.config.settings.executor={tool:'grok',model:'grok-4.6',effort:'high',instructions:'implement'};deliver(saved);
   const reply=(requestId:unknown,ids:string[])=>deliver({type:'team_capabilities',requestId,tool:'grok',capabilities:{models:ids.map(id=>({id,efforts:['high','medium','low']})),detail:'live ACP'}});
   const first=messages.findLast(x=>x.type==='team_capabilities')!;reply(first.requestId,['grok-4.6','grok-4.5']);
-  const modelIds=()=>Array.from(element('team-executor-models').children).map(x=>x.getAttribute('value'));
+  const modelIds=()=>Array.from(element('team-executor-models').children).map(x=>x.getAttribute('value')).filter(Boolean);
   expect(modelIds()).toEqual(['grok-4.6','grok-4.5']);
   element('team-refresh').click();deliver(saved);
   const pending=messages.findLast(x=>x.type==='team_capabilities')!;expect(pending.requestId).not.toBe(first.requestId);
@@ -108,6 +198,24 @@ describe('real collaboration form script',()=>{
   expect(modelIds()).toContain('grok-4.7');
   change('team-executor-model','grok-4.7');change('team-executor-effort','high');element('team-save').click();
   expect(messages.findLast(x=>x.type==='team_save')).toMatchObject({settings:{executor:{tool:'grok',model:'grok-4.7',effort:'high'}}});
+ });
+ it("refreshes Grok on reopening and drops unsupported effort when switching models", async () => {
+  const {messages,element,deliver,change,state}=await setup();element("tab-team").click();
+  const saved=state();saved.config.settings.executor={tool:"grok",model:"",effort:"",instructions:""};deliver(saved);
+  const first=messages.findLast(x=>x.type==="team_capabilities")!;
+  const reply=(requestId:unknown, models:{id:string,efforts:string[]}[],defaultModel?:string)=>deliver({type:"team_capabilities",requestId,tool:"grok",capabilities:{models,defaultModel}});
+  reply(first.requestId,[{id:"grok-4.6",efforts:["low","high","xhigh"]}]);
+  const effort=element("team-executor-effort") as HTMLSelectElement;
+  expect(Array.from(effort.options).map(o=>o.value)).toEqual([""]);
+  element("tab-accounts").click();element("tab-team").click();deliver(saved);
+  const refreshed=messages.findLast(x=>x.type==="team_capabilities")!;expect(refreshed.requestId).not.toBe(first.requestId);
+  reply(refreshed.requestId,[{id:"grok-4.7",efforts:["low","medium","high","xhigh"]},{id:"grok-4.5",efforts:["low","medium","high"]}],"grok-4.7");
+  expect(Array.from(effort.options).map(o=>o.value)).toContain("xhigh");
+  change("team-executor-model","grok-4.7");change("team-executor-effort","xhigh");
+  change("team-executor-model","grok-4.5");
+  expect(effort.value).toBe("");expect(Array.from(effort.options).map(o=>o.value)).not.toContain("xhigh");
+  change("team-executor-effort","high");element("team-save").click();
+  expect(messages.findLast(x=>x.type==="team_save")).toMatchObject({settings:{executor:{model:"grok-4.5",effort:"high"}}});
  });
  it('does not initialize collaboration when only viewing the account page',async()=>{
   const {messages,element}=await setup();expect(messages.some(x=>x.type==='team_ready')).toBe(false);

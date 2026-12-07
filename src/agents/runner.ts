@@ -5,9 +5,11 @@ import { join, resolve } from "node:path";
 import { z } from "zod";
 import { AgentStore, resolveProject } from "./store";
 import { artifactId, captureSnapshot } from "./artifacts";
-import { evidenceSchema, finalizePlanInputSchema, reviewSchema, runInputSchema, runSchema, taskInputSchema, summarizeTask, type FinalizePlanInput, type TaskSummary, type RunInput, type RunRecord, type TaskInput, type TaskRecord, type ToolId, type ToolProfile, type WorkerAdapter, type WorkerEvent, type WorkerHandle, type WorkerResult } from "./contracts";
+import { evidenceSchema, finalizePlanInputSchema, reviewSchema, runInputSchema, runSchema, taskInputSchema, summarizeTask, type FinalizePlanInput, type EditableConfig, type PlanningRole, type TaskSummary, type RunInput, type RunRecord, type TaskInput, type TaskRecord, type ToolId, type ToolProfile, type WorkerAdapter, type WorkerEvent, type WorkerHandle, type WorkerResult } from "./contracts";
 import { diagnostic } from "./adapters/process";
 import { stopWorkerJob } from "./reconcile";
+import { prepareCageBrief, restoreCageCriteria, restoreCageReferences, validateCageBrief } from "./cageBrief";
+import { coordinatorPlanSchema, coordinatorFinalSchema, coordinatorAcceptanceSchema, coordinatorResultFormats, type RoleBinding } from "./contracts";
 import { resolveCodexCommand } from "./paths";
 
 export interface RunPage {
@@ -22,12 +24,47 @@ type CloseInput = z.infer<typeof closeSchema>;
 function homeKey(home: string): string { const path = resolve(home); return process.platform === "win32" ? path.toLowerCase() : path; }
 /** 判断调用仍可能写入；输入记录；返回是否占用；不抛异常。 */
 function pending(run: RunRecord): boolean { return ["queued", "running", "unknown"].includes(run.state); }
-/** 判断最近两次有效审查是否对同一产物给出相同阻塞；输入任务；返回是否应停止；不抛异常。 */
-function repeatedBlock(task:TaskRecord):boolean {
-  const [current,older]=task.runs.filter(run=>run.role==="reviewer"&&run.state==="succeeded").slice(-2).reverse();
-  if (!current || !older || !current.findings.some(finding=>finding.severity==="blocking")) {return false;}
-  const artifact=task.runs.find(run=>run.id===current.afterRunId)?.artifactId;
-  return !!artifact && artifact===task.runs.find(run=>run.id===older.afterRunId)?.artifactId && JSON.stringify(current.findings)===JSON.stringify(older.findings);
+const reviewRoles = ["reviewer", "reviewer2"] as const;
+
+/** Select planning roles when creating a task. Preserve the original code-review fallback when neither slot is set. */
+function configuredPlanningRoles(settings: EditableConfig): PlanningRole[] {
+  if (settings.planReviewer2) {return settings.planReviewer ? ["planReviewer", "planReviewer2"] : ["planReviewer2"];}
+  return settings.planReviewer || settings.reviewer || settings.reviewer2 ? ["planReviewer"] : [];
+}
+
+/** Return the required reviewers for this task, including records saved before the second slot existed. */
+function planningRoles(task: TaskRecord): PlanningRole[] {
+  return task.planReview ? task.planReviewRoles ?? ["planReviewer"] : [];
+}
+
+/** Read the latest run for each planning slot in submission order. */
+function latestPlanningRuns(task: TaskRecord): RunRecord[] {
+  const latest = new Map<PlanningRole, RunRecord>();
+  for (const run of task.runs) {
+    if (run.role === "planReviewer" || run.role === "planReviewer2") {
+      latest.delete(run.role);
+      latest.set(run.role, run);
+    }
+  }
+  return [...latest.values()];
+}
+
+/** Only a confirmed terminal review without structured findings may repeat the same work. */
+function interruptedReview(run: RunRecord): boolean {
+  if (!["planReviewer", "planReviewer2", "reviewer", "reviewer2"].includes(run.role) ||
+      !["needs_input", "failed", "cancelled"].includes(run.state) || run.endedAt === null || run.findings.length) {return false;}
+  try {return !reviewSchema.safeParse(JSON.parse(run.result.trim().replace(/^```(?:json)?\s*/, "").replace(/\s*```$/, ""))).success;}
+  catch {return true;}
+}
+
+/** Compare repeat findings from the same reviewer across attempts. */
+function repeatedBlock(task: TaskRecord): boolean {
+  return reviewRoles.some(role => {
+    const [current, older] = task.runs.filter(run => run.role === role && run.state === "succeeded").slice(-2).reverse();
+    if (!current || !older || !current.findings.some(finding => finding.severity === "blocking")) { return false; }
+    const artifact = task.runs.find(run => run.id === current.afterRunId)?.artifactId;
+    return !!artifact && artifact === task.runs.find(run => run.id === older.afterRunId)?.artifactId && JSON.stringify(current.findings) === JSON.stringify(older.findings);
+  });
 }
 
 /** 独立宿主持有的任务执行器；只执行明确工具调用，不后台决定下一角色。 */
@@ -84,9 +121,10 @@ export class AgentRunner {
     return this.exclusive(async () => {
       const config = await this.store.getProjectConfig(input.root);
       if (!config?.settings.enabled || !config.settings.executor) {throw new Error("当前项目尚未启用协作或未选择执行者。");}
-      if (input.planReview && !(config.settings.planReviewer ?? config.settings.reviewer)) {throw new Error("规划互审未配置独立审查者；请配置规划互审者或代码审查者，主 Codex 可自行规划但不能冒充独立互审。");}
+      const roles = input.planReview ? configuredPlanningRoles(config.settings) : [];
+      if (input.planReview && roles.length === 0) {throw new Error("规划互审未配置独立审查者；请配置规划互审者或代码审查者，总负责人 可自行规划但不能冒充独立互审。");}
       if ([...this.cache.values()].some(task => task.project.id === config.project.id && (task.state === "active" || task.state === "blocked" || task.runs.some(pending)))) {throw new Error("本项目已有活动协作任务，请续接或明确结束原任务；不同 worktree 可独立执行。");}
-      const task: TaskRecord = { schemaVersion: 1, id: randomUUID(), project: config.project, state: "active", goal: input.goal, scope: input.scope, criteria: input.criteria, ...(input.planReview === undefined ? {} : { planReview: input.planReview }), createdAt: this.clock(), updatedAt: this.clock(), limits: structuredClone(config.settings.limits), baseline: await captureSnapshot(config.project.root, input.scope), runs: [], evidence: [], reason: "" };
+      const task: TaskRecord = { schemaVersion: 1, id: randomUUID(), project: config.project, state: "active", goal: input.goal, scope: input.scope, criteria: input.criteria, ...(config.settings.coordinator ? { coordinatorRequired: true } : {}), ...(input.planReview === undefined ? {} : { planReview: input.planReview }), ...(roles.length ? { planReviewRoles: roles } : {}), createdAt: this.clock(), updatedAt: this.clock(), limits: structuredClone(config.settings.limits), baseline: await captureSnapshot(config.project.root, input.scope), runs: [], evidence: [], reason: "" };
       await this.persist(task); this.cache.set(task.id, task); return structuredClone(task);
     });
   }
@@ -102,18 +140,45 @@ export class AgentRunner {
       if (task.runs.some(run => run.state === "unknown")) {throw new Error("存在结果未知的运行，必须先核实，不能重复写入。");}
       if (task.runs.some(pending)) {throw new Error("此任务仍有执行或审查进行中。");}
       if (task.state !== "active" && task.state !== "blocked") {throw new Error("任务已经结束。");}
-      if (repeatedBlock(task)) {throw new Error("相同产物重复出现相同阻塞意见，已停止返工，请汇报现状。");}
-      if (input.role === "planReviewer") {
+      if (input.role === "executor" && repeatedBlock(task)) {throw new Error("相同产物重复出现相同阻塞意见，已停止返工，请汇报现状。");}
+      const role = input.role;
+      if ((role === "coordinator") !== !!input.coordinatorStage) {throw new Error("总负责人调用需要 coordinatorStage，其余角色无需该参数。");}
+      if (role === "coordinator") {
+        if (!task.coordinatorRequired) {throw new Error("本任务沿用当前对话负责，请在新任务开始前选择总负责人。");}
+        if (input.coordinatorStage !== "accept" && task.runs.some(run => run.role === "executor")) {throw new Error("执行已经开始，方案记录已冻结。");}
+        if (input.coordinatorStage === "finalize") {
+          const reviews = latestPlanningRuns(task);
+          if (!task.planReview || reviews.at(-1)?.id !== input.afterRunId || planningRoles(task).some(required => !reviews.some(run => run.role === required && run.state === "succeeded"))) {throw new Error("总负责人定稿必须引用本任务最新且全部完成的规划互审。");}
+        }
+      }
+      if (task.coordinatorRequired && role !== "coordinator" && !task.runs.some(run => run.role === "coordinator" && run.coordinatorStage === "plan" && run.state === "succeeded")) {throw new Error("请先完成所选总负责人的方案，再进行互审或执行。");}
+      const planning = role === "planReviewer" || role === "planReviewer2";
+      const lastReview = [...task.runs].reverse().find(run => run.role === role && (planning || run.afterRunId === (input.afterRunId ?? null)));
+      const retry = lastReview && !lastReview.authPaused && interruptedReview(lastReview) ? lastReview : undefined;
+      if (retry) {
+        const original = runInputSchema.parse({ ...input, stepKey: retry.stepKey, expectedRevision: retry.configRevision, resumeRunId: retry.resumeRunId ?? undefined });
+        if (input.resumeRunId !== retry.id || createHash("sha256").update(JSON.stringify(original)).digest("hex") !== retry.requestHash) {
+          throw new Error("无结论的中断评审请使用原运行 ID、新 stepKey 和相同评审内容重试。");
+        }
+      }
+      if (planning) {
         if (!task.planReview) {throw new Error("本任务未开启规划互审，请沿用原任务流程。");}
         if (task.runs.some(run => run.role === "executor")) {throw new Error("执行已经开始，规划记录已冻结。");}
-        const interrupted = [...task.runs].reverse().find(run => run.role === "planReviewer");
+        const required = planningRoles(task);
+        const reviews = latestPlanningRuns(task);
+        if (!required.includes(role)) {throw new Error("该规划审查角色不属于本任务。");}
+        const interrupted = reviews.find(run => run.authPaused);
+        if (required.length === 2 && (reviews.some(run => run.role === role && !run.authPaused && !interruptedReview(run)) || (role === "planReviewer2" && !reviews.some(run => run.role === "planReviewer" && run.state === "succeeded")))) {
+          throw new Error("双人规划互审请先完成第一位，再调用第二位，每位审查一次。");
+        }
         if (interrupted?.authPaused && input.resumeRunId !== interrupted.id) {throw new Error("规划互审因切号暂停，必须按原运行 ID 精确续接，不能替换成新草案。");}
-        if (task.runs.filter(run => run.role === "planReviewer" && !run.authPaused).length >= 2) {throw new Error("规划互审最多两轮，已达到上限；请由主 Codex 汇报并定稿。");}
+        if (task.runs.filter(run => (run.role === "planReviewer" || run.role === "planReviewer2") && !run.authPaused && !interruptedReview(run)).length >= 2) {throw new Error("规划互审最多两轮，已达到上限；请由总负责人 汇报并定稿。");}
       }
       const config = await this.store.getProjectConfig(task.project.root);
       if (!config?.settings.enabled || config.revision !== input.expectedRevision) {throw new Error("项目未启用或配置已变化，请重新读取配置。");}
-      const binding = input.role === "planReviewer" ? config.settings.planReviewer ?? config.settings.reviewer : config.settings[input.role];
-      if (!binding) {throw new Error("该角色尚未配置；主 Codex 可以直接处理。");}
+      const binding = role === "planReviewer" && planningRoles(task).length === 1
+        ? config.settings.planReviewer ?? config.settings.reviewer ?? config.settings.reviewer2 : config.settings[role];
+      if (!binding) {throw new Error("该角色尚未配置；总负责人 可以直接处理。");}
       const configuredCommand = config.settings.tools[binding.tool];
       if (!configuredCommand) {throw new Error("所选工具缺少可执行路径，请在助手中配置。");}
       const command = binding.tool === "codex" ? await resolveCodexCommand(configuredCommand) : configuredCommand;
@@ -121,30 +186,44 @@ export class AgentRunner {
       if (binding.tool === "codex" && this.barriers.has(home)) {throw new Error("正在切换 Codex 账号，暂不接受新 Codex 调用。");}
       const count = task.runs.filter(run => run.role === "executor" && !run.authPaused).length;
       if (input.role === "executor" && task.planReview) {
-        const latest = [...task.runs].reverse().find(run => run.role === "planReviewer");
-        if (latest?.state !== "succeeded" || task.planApproval?.reviewRunId !== latest.id) {throw new Error("最新规划互审尚未成功完成并由主 Codex 定稿，不能启动执行。");}
+        const latest = latestPlanningRuns(task).at(-1);
+        if (latest?.state !== "succeeded" || task.planApproval?.reviewRunId !== latest.id) {throw new Error("最新规划互审尚未成功完成并由总负责人 定稿，不能启动执行。");}
       }
       if (input.role === "executor" && count >= task.limits.reworks + 1) {throw new Error("已达到本任务返工上限，请汇报现状，不能继续自动尝试。");}
       const elapsed = task.runs.reduce((sum, run) => sum + Math.max(0, (run.endedAt ?? this.clock()) - run.startedAt), 0);
       if (task.limits.taskMinutes > 0 && elapsed >= task.limits.taskMinutes * 60000) {throw new Error("已达到任务累计时间上限。");}
-      if (input.role === "reviewer") {
+      if (input.role === "reviewer" || input.role === "reviewer2" || input.coordinatorStage === "accept") {
         const produced = task.runs.find(run => run.id === input.afterRunId && run.role === "executor" && run.state === "succeeded");
         if (!produced?.artifactId) {throw new Error("审查必须引用本任务已完成的执行产物。");}
-        if (task.runs.some(run => run.role === "reviewer" && run.afterRunId === produced.id && !run.authPaused)) {throw new Error("该执行产物已经审查，不能换 stepKey 反复审查。");}
+        if (input.role !== "coordinator" && task.runs.some(run => run.role === input.role && run.afterRunId === produced.id && !run.authPaused && !interruptedReview(run))) {throw new Error("该执行产物已经审查，不能换 stepKey 反复审查。");}
         if (artifactId(await captureSnapshot(task.project.root, task.scope)) !== produced.artifactId) {throw new Error("执行产物已有变化，不能使用过期产物发起审查。");}
       }
       let resumeSession: string | null = null;
       if (input.resumeRunId) {
         const resume = task.runs.find(run => run.id === input.resumeRunId);
         if (resume?.binding.tool !== binding.tool || resume.binding.model !== binding.model || resume.role !== input.role) {throw new Error("续接必须使用同一任务、角色、工具、模型的明确会话 ID。");}
-        if (resume.sessionId) {resumeSession = resume.sessionId;}
-        else if (input.role !== "planReviewer" || !resume.authPaused || resume.binding.effort !== binding.effort || this.prompt(task, input, binding.instructions) !== resume.prompt) {throw new Error("没有可恢复会话；仅允许按原运行 ID、模型和原草案重启已核实暂停的只读规划互审。");}
+        if (retry) {
+          if (resume.binding.effort !== binding.effort || resume.binding.instructions !== binding.instructions) {throw new Error("重试须使用原评审配置。");}
+          resumeSession = binding.tool === "claude-cage" ? null : resume.sessionId;
+        } else if (resume.sessionId) {resumeSession = resume.sessionId;}
+        else if (!planning || !resume.authPaused || resume.binding.effort !== binding.effort || this.prompt(task, input, binding.instructions) !== resume.prompt) {throw new Error("没有可恢复会话；仅允许按原运行 ID、模型和原草案重启已核实暂停的只读规划互审。");}
         // 切号可能发生在 session 通知前；宿主已核实停止的只读原草案可重启，写入角色仍必须有会话 ID。
       }
-      const prompt = this.prompt(task, input, binding.instructions);
+      const prompt = binding.tool === "claude-cage" ? prepareCageBrief(task, retry ? { ...input, resumeRunId: undefined } : input) : this.prompt(task, input, binding.instructions);
       if (!runSchema.shape.prompt.safeParse(prompt).success) {throw new Error("协作交接提示过长，请缩短本次 prompt；定稿方案会自动带入，无需重复粘贴。");}
       const run: RunRecord = { id: randomUUID(), taskId: task.id, stepKey: input.stepKey, role: input.role, state: "queued", binding: structuredClone(binding), configRevision: config.revision, requestHash: hash, prompt, afterRunId: input.afterRunId ?? null, resumeRunId: input.resumeRunId ?? null, sessionId: null, actualModel: null, pid: null, command, codexHome: binding.tool === "codex" ? home : null, authPaused: false, startedAt: this.clock(), endedAt: null, result: "", reason: "", artifactId: null, snapshot: null, findings: [], events: [] };
-      if (input.role === "planReviewer") {delete task.planApproval;}
+      if (input.coordinatorStage) {run.coordinatorStage = input.coordinatorStage;}
+      if (binding.tool === "claude-cage") {
+        const editor: RoleBinding = config.settings.cageEditor ?? { tool: "codex", model: null, effort: null, instructions: "" };
+        const editorPath = config.settings.tools[editor.tool];
+        if (!editorPath) {throw new Error("请配置 Cage 话术润色者的 Codex 或 Antigravity 工具路径。");}
+        if (editor.tool === "codex" && this.barriers.has(home)) {throw new Error("Codex 正在切换账号，Cage 话术润色等待切换完成。");}
+        const brief = validateCageBrief(task, input.cageBrief ?? "");
+        run.cagePolish = { binding: structuredClone(editor), command: editor.tool === "codex" ? await resolveCodexCommand(editorPath) : editorPath,
+          codexHome: editor.tool === "codex" ? home : null, state: "queued", result: "", reason: "", sessionId: null, actualModel: null,
+          prompt: "請只潤飾下面的交接摘要，保留原意、技術名稱、事實與 C1、C2 等驗收代號。用臺灣軟體團隊日常溝通的自然繁體中文，客氣、直接，像跟同事商量。不要增加技術判斷或驗收條件，不要提及使用者的位置、時區、身分或本機資訊。不要呼叫工具或讀取檔案。只回傳潤飾後的摘要正文。\n\n" + brief + (editor.instructions ? "\n潤飾補充要求：\n" + editor.instructions : "") };
+      }
+      if (planning) {delete task.planApproval;}
       task.runs.push(run); task.state = "active"; task.reason = ""; await this.persist(task); this.cache.set(task.id, task);
       const remaining = Math.min(task.limits.runMinutes > 0 ? task.limits.runMinutes * 60000 : Infinity, task.limits.taskMinutes > 0 ? task.limits.taskMinutes * 60000 - elapsed : Infinity);
       const operation = this.execute(task, run, { command, ...(binding.tool === "codex" ? { codexHome: home } : {}) }, resumeSession, Number.isFinite(remaining) ? remaining : null);
@@ -154,7 +233,7 @@ export class AgentRunner {
     });
   }
 
-  /** 记录主 Codex 对最新规划互审的定稿；输入原任务/审查 ID、最终方案和意见依据；返回持久化任务副本，不启动 worker；未完成、过期、冲突、冻结或状态不可靠时抛 Error，输入和存储错误传播。 */
+  /** 记录总负责人 对最新规划互审的定稿；输入原任务/审查 ID、最终方案和意见依据；返回持久化任务副本，不启动 worker；未完成、过期、冲突、冻结或状态不可靠时抛 Error，输入和存储错误传播。 */
   async finalizePlan(value: FinalizePlanInput): Promise<TaskRecord> {
     const input = finalizePlanInputSchema.parse(value);
     return this.exclusive(async () => {
@@ -162,15 +241,25 @@ export class AgentRunner {
       if (!task.planReview) {throw new Error("本任务未开启规划互审，不能补写定稿记录。");}
       if (task.runs.some(run => run.state === "unknown")) {throw new Error("存在结果未知的运行，必须先核实，不能定稿。");}
       if (!["active", "blocked"].includes(task.state)) {throw new Error("任务已经结束，不能改写规划定稿。");}
-      const latest = [...task.runs].reverse().find(run => run.role === "planReviewer");
+      const reviews = latestPlanningRuns(task);
+      const latest = reviews.at(-1);
       if (latest?.id !== input.reviewRunId) {throw new Error("定稿必须引用本任务最新的规划互审，审查 ID 不存在、归属不符或已过期。");}
       if (latest.state !== "succeeded") {throw new Error("最新规划互审尚未成功完成，不能定稿。");}
       if (task.planApproval?.reviewRunId === input.reviewRunId && task.planApproval.finalPlan === input.finalPlan && task.planApproval.decisionNotes === input.decisionNotes) {return structuredClone(task);}
       if (task.runs.some(pending)) {throw new Error("此任务仍有执行或审查进行中，不能定稿。");}
       if (task.planApproval) {throw new Error("该规划已有定稿，提交内容冲突；不得改写原定稿记录。");}
       if (task.runs.some(run => run.role === "executor")) {throw new Error("执行已经开始，规划记录已冻结。");}
-      const blockers = latest.findings.filter(finding => finding.severity === "blocking");
-      // 检查可追溯性和最低解释量；意见是否有理仍由主 Codex 负责，不能把长度校验当作语义证明。
+      if (planningRoles(task).some(role => !reviews.some(run => run.role === role && run.state === "succeeded"))) {
+        throw new Error("请先完成本任务配置的所有规划互审，再由总负责人 定稿。");
+      }
+      if (task.coordinatorRequired) {
+        const coordinator = [...task.runs].reverse().find(run => run.role === "coordinator" && run.coordinatorStage === "finalize" && run.afterRunId === latest.id);
+        if (coordinator?.state !== "succeeded") {throw new Error("请先由所选总负责人完成本轮定稿。");}
+        const decision = coordinatorFinalSchema.parse(JSON.parse(coordinator.result));
+        if (decision.finalPlan !== input.finalPlan || decision.decisionNotes !== input.decisionNotes) {throw new Error("请按总负责人的实际定稿内容记录方案和意见依据。");}
+      }
+      const blockers = reviews.flatMap(run => run.findings.filter(finding => finding.severity === "blocking"));
+      // 检查可追溯性和最低解释量；意见是否有理仍由总负责人 负责，不能把长度校验当作语义证明。
       if (blockers.length && (input.decisionNotes.length < 32 || blockers.some(finding => !input.decisionNotes.includes(finding.criterionId)))) {throw new Error("存在阻塞意见，定稿依据必须逐项引用验收 ID，并具体说明采纳或拒绝的理由及证据。");}
       const config = await this.store.getProjectConfig(task.project.root);
       if (!config?.settings.enabled || !config.settings.executor) {throw new Error("当前项目未启用执行者，不能定稿。");}
@@ -185,16 +274,22 @@ export class AgentRunner {
 
   /** 为角色形成有边界交接；输入任务/调用/职责；返回提示文本；不读取完整对话历史。 */
   private prompt(task: TaskRecord, input: RunInput, instructions: string): string {
+    if (input.role === "coordinator" && input.coordinatorStage) {
+      const previous = task.runs.filter(run => run.state === "succeeded" && run.role !== "executor").slice(-6).map(run => ({ role: run.role, stage: run.coordinatorStage, result: run.result }));
+      return `You are the selected project coordinator. Own the implementation plan, decisions on independent reviews, and final acceptance. Work read-only and do not delegate, modify files, commit or publish. Use only the actual evidence and current requirements.\nStage: ${input.coordinatorStage}\nGoal: ${task.goal}\nScope: ${JSON.stringify(task.scope)}\nAcceptance: ${JSON.stringify(task.criteria)}\nPrevious decisions and reviews: ${JSON.stringify(previous)}\nRole instructions: ${instructions}\nTask handoff: ${input.prompt}\nReturn ONLY JSON: ${coordinatorResultFormats[input.coordinatorStage]}`;
+    }
     const review = input.role !== "executor" ? '\nReturn ONLY JSON: {"findings":[{"criterionId":"existing criterion ID","severity":"blocking or suggestion","description":"specific defect","evidence":"file/line, draft passage or test evidence"}]}. Return {"findings":[]} when no defect blocks acceptance. Do not invent extra requirements. Do not write files or run modifying commands. Use read tools; Codex may use read-only inspection commands inside its read-only sandbox. Do not delegate, commit, push, publish, or access credentials.' : "\nImplement within scope; preserve existing user changes. Report changed files, commands actually run and results, and any unmet criteria. Do not delegate, commit, push, publish, or access credentials.";
-    const planning = input.role === "planReviewer" ? "\nReview the parent Codex draft only. Check current requirement evidence, existing capabilities and dependencies, module ownership, and the smallest complete solution. Identify necessary cross-module effects and how to verify them. Advise only; the parent Codex decides which findings to adopt or reject and explicitly finalizes the plan before execution." : "";
+    const planning = (input.role === "planReviewer" || input.role === "planReviewer2") ? "\nReview the coordinator draft only. Check current requirement evidence, existing capabilities and dependencies, module ownership, and the smallest complete solution. Identify necessary cross-module effects and how to verify them. Advise only; the coordinator decides which findings to adopt or reject and explicitly finalizes the plan before execution." : "";
     // Scope 是提示中的业务边界，不是文件系统写入白名单；只读权限由原生工具控制。
-    const approved = input.role === "executor" && task.planReview ? `\nParent Codex final plan:\n${task.planApproval?.finalPlan}\nParent decision notes:\n${task.planApproval?.decisionNotes}` : "";
-    return `You are a delegated ${input.role}; the parent Codex remains responsible for planning and final acceptance.\nGoal: ${task.goal}\nScope: ${JSON.stringify(task.scope)}\nAcceptance: ${JSON.stringify(task.criteria)}\nRole instructions: ${instructions}\nTask instructions: ${input.prompt}${approved}${planning}${review}`;
+    const draft = [...task.runs].reverse().find(run => run.role === "coordinator" && run.coordinatorStage === "plan" && run.state === "succeeded");
+    const approved = input.role === "executor" && task.planReview ? `\nCoordinator final plan:\n${task.planApproval?.finalPlan}\nDecision notes:\n${task.planApproval?.decisionNotes}` : task.coordinatorRequired && draft ? `\nCoordinator plan:\n${coordinatorPlanSchema.parse(JSON.parse(draft.result)).plan}` : "";
+    return `You are a delegated ${input.role}; the coordinator remains responsible for planning and final acceptance.\nGoal: ${task.goal}\nScope: ${JSON.stringify(task.scope)}\nAcceptance: ${JSON.stringify(task.criteria)}\nRole instructions: ${instructions}\nTask instructions: ${input.prompt}${approved}${planning}${review}`;
   }
 
   /** 启动并跟踪一次工具；输入内部任务/调用/路径/会话/剩余毫秒（null 不限时）；返回完成 Promise；错误转为记录，不自动重发。 */
   private async execute(task: TaskRecord, run: RunRecord, profile: ToolProfile, resumeSession: string | null, milliseconds: number | null): Promise<void> {
     let handle: WorkerHandle | undefined;
+    let polishing = false;
     let bytes = 0;
     const stop = async (reason: string): Promise<void> => {
       this.stops.set(run.id, reason);
@@ -215,6 +310,37 @@ export class AgentRunner {
     };
     try {
       if (this.stops.has(run.id)) { await this.finish(task, run, { state: "cancelled", text: "", reason: this.stops.get(run.id) ?? "已取消。" }); return; }
+      const polish = run.cagePolish;
+      if (polish) {
+        polishing = true;
+        polish.state = "running";
+        const editorRun: RunRecord = { ...structuredClone(run), role: "cageEditor", binding: polish.binding, command: polish.command, codexHome: polish.codexHome, prompt: polish.prompt };
+        handle = await this.adapters[polish.binding.tool].start({ task: structuredClone(task), run: editorRun,
+          profile: { command: polish.command, ...(polish.codexHome ? { codexHome: polish.codexHome } : {}) }, resumeSession: null }, value => {
+          if (value.kind === "session") {polish.sessionId = value.text;}
+          if (value.kind === "model") {polish.actualModel = value.text;}
+          emit({ ...value, kind: "text", text: `[Cage 话术润色 · ${polish.binding.tool}] ${value.text}` });
+        });
+        this.handles.set(run.id, handle); run.pid = handle.pid; run.state = "running";
+        await this.exclusive(() => this.persist(task));
+        if (this.stops.has(run.id)) {await handle.cancel();}
+        const rewritten = await handle.done;
+        if (this.stops.has(run.id) && rewritten.state !== "unknown") {
+          rewritten.state = this.stops.get(run.id) === "用户取消任务。" || run.authPaused ? "cancelled" : "failed";
+          rewritten.reason = this.stops.get(run.id) ?? "已停止。";
+        }
+        polish.state = rewritten.state; polish.reason = rewritten.reason;
+        if (rewritten.state !== "succeeded" || this.stops.has(run.id)) {await this.finish(task, run, rewritten); return;}
+        // Validate the actual model output again before sending it to Cage.
+        polish.result = validateCageBrief(task, rewritten.text);
+        if (run.role === "cageEditor") {throw new Error("内部润色运行不能再次派发 Cage。");}
+        run.prompt = prepareCageBrief(task, { taskId: task.id, stepKey: run.stepKey, role: run.role,
+          ...(run.coordinatorStage ? { coordinatorStage: run.coordinatorStage } : {}), prompt: "", expectedRevision: run.configRevision, cageBrief: polish.result });
+        await this.exclusive(() => this.persist(task));
+        this.handles.delete(run.id); handle = undefined;
+        polishing = false;
+        if (this.stops.has(run.id)) {await this.finish(task, run, { state: "cancelled", text: "", reason: this.stops.get(run.id) ?? "已取消。" }); return;}
+      }
       handle = await this.adapters[run.binding.tool].start({ task: structuredClone(task), run: structuredClone(run), profile, resumeSession }, emit);
       this.handles.set(run.id, handle); run.pid = handle.pid; run.state = "running";
       await this.exclusive(() => this.persist(task));
@@ -224,6 +350,7 @@ export class AgentRunner {
       await this.finish(task, run, result);
     } catch (error) {
       const stopped = !handle || await handle.cancel();
+      if (polishing && run.cagePolish) {run.cagePolish.state = stopped ? "failed" : "unknown"; run.cagePolish.reason = diagnostic(error instanceof Error ? error.message : String(error));}
       await this.finish(task, run, { state: stopped ? "failed" : "unknown", text: "", reason: diagnostic(error instanceof Error ? error.message : String(error)) });
     } finally { clearTimeout(timer); this.handles.delete(run.id); this.stops.delete(run.id); }
   }
@@ -237,16 +364,30 @@ export class AgentRunner {
       if (output.length > 65536) { run.state = "failed"; run.reason = "结果超过 64 KiB 上限，请缩小输出范围。"; }
       if (run.state === "succeeded") {
         if (run.role === "executor") { run.snapshot = await captureSnapshot(task.project.root, task.scope); run.artifactId = artifactId(run.snapshot); }
-        else {
+        else if (run.role === "coordinator") {
           try {
             const parsed: unknown = JSON.parse(run.result.trim().replace(/^```(?:json)?\s*/, "").replace(/\s*```$/, ""));
-            run.findings = reviewSchema.parse(parsed).findings;
+            const schema = run.coordinatorStage === "plan" ? coordinatorPlanSchema : run.coordinatorStage === "finalize" ? coordinatorFinalSchema : coordinatorAcceptanceSchema;
+            const decision = schema.parse(parsed);
+            if (run.binding.tool === "claude-cage") {
+              if ("plan" in decision) {decision.plan = restoreCageReferences(task, decision.plan);}
+              if ("finalPlan" in decision) {decision.finalPlan = restoreCageReferences(task, decision.finalPlan); decision.decisionNotes = restoreCageReferences(task, decision.decisionNotes);}
+            }
+            if ("evidence" in decision && run.binding.tool === "claude-cage") {decision.evidence = restoreCageCriteria(task, decision.evidence);}
+            if ("evidence" in decision && decision.evidence.some(row => !task.criteria.some(criterion => criterion.id === row.criterionId))) {throw new Error("总负责人引用了未提供的验收条件。");}
+            run.result = JSON.stringify(decision);
+          } catch (error) {run.state = "failed"; run.reason = `总负责人结果无效：${diagnostic(String(error))}`;}
+        } else {
+          try {
+            const parsed: unknown = JSON.parse(run.result.trim().replace(/^```(?:json)?\s*/, "").replace(/\s*```$/, ""));
+            const findings = reviewSchema.parse(parsed).findings;
+            run.findings = run.binding.tool === "claude-cage" ? restoreCageCriteria(task, findings) : findings;
             if (run.findings.some(finding => !task.criteria.some(criterion => criterion.id === finding.criterionId))) {throw new Error("审查引用了不存在的验收条件。");}
             if (repeatedBlock(task)) { task.state = "blocked"; task.reason = "相同产物重复出现相同阻塞意见，已停止返工。"; }
           } catch (error) { run.state = "failed"; run.reason = `审查结果无效：${diagnostic(String(error))}`; }
         }
       }
-      if (run.state !== "succeeded" && task.state !== "cancelled") { task.state = "blocked"; task.reason = run.reason || "调用未完成，等待主 Codex 或用户处理。"; }
+      if (run.state !== "succeeded" && task.state !== "cancelled") { task.state = "blocked"; task.reason = run.reason || "调用未完成，等待总负责人 或用户处理。"; }
       await this.persist(task);
     });
   }
@@ -292,6 +433,8 @@ export class AgentRunner {
     const task=await this.task(taskId), run=task.runs.find(row=>row.id===runId);
     if (run?.state!=="unknown") {throw new Error("只能核实此任务中明确的未知运行。");}
     await this.stopOriginalJob(run.id,this.work.has(run.id));
+    const original = run.cagePolish && run.cagePolish.state !== "succeeded" ? run.cagePolish : run;
+    await this.adapters[original.binding.tool]?.reconcile?.({ command: original.command }, run.id);
     await this.work.get(run.id);
     return this.exclusive(async()=>{
       run.state="cancelled";run.endedAt=this.clock();run.reason="用户显式核实：原运行 Job 已停止；原需求未完成，未自动重跑。";
@@ -303,7 +446,7 @@ export class AgentRunner {
     });
   }
 
-  /** 记录主 Codex 的逐项验收结论；输入任务/状态/证据；返回关闭记录；缺证据或运行未停止时拒绝关闭。 */
+  /** 记录总负责人 的逐项验收结论；输入任务/状态/证据；返回关闭记录；缺证据或运行未停止时拒绝关闭。 */
   closeTask(value: CloseInput): Promise<TaskRecord> {
     const input = closeSchema.parse(value);
     return this.exclusive(async () => {
@@ -320,11 +463,19 @@ export class AgentRunner {
         const produced = [...task.runs].reverse().find(run => run.role === "executor");
         if (produced?.state !== "succeeded" || !produced.artifactId) {throw new Error("执行产物尚未可靠完成，不能标记通过。");}
         if (artifactId(await captureSnapshot(task.project.root, task.scope)) !== produced.artifactId) {throw new Error("验收产物已有变化，原审查或验证不能直接复用。");}
+        if (task.coordinatorRequired) {
+          const accepted = [...task.runs].reverse().find(run => run.role === "coordinator" && run.coordinatorStage === "accept" && run.afterRunId === produced.id);
+          if (accepted?.state !== "succeeded") {throw new Error("请先由所选总负责人验收当前执行产物。");}
+          const decision = coordinatorAcceptanceSchema.parse(JSON.parse(accepted.result));
+          if (!decision.approved || JSON.stringify(decision.evidence) !== JSON.stringify(input.evidence)) {throw new Error("总负责人尚未批准通过，或验收证据与其实际结论不一致。");}
+        }
         const config = await this.store.getProjectConfig(task.project.root);
-        if (config?.settings.reviewer && !task.runs.some(run => run.role === "reviewer" && run.afterRunId === produced.id && run.state === "succeeded")) {throw new Error("已配置的独立审查尚未完成，不能跳过审查标记通过。");}
+        const reviews = task.runs.filter(run => (run.role === "reviewer" || run.role === "reviewer2") && run.afterRunId === produced.id && run.state === "succeeded");
+        if (reviewRoles.some(role => config?.settings[role] && !reviews.some(run => run.role === role))) {throw new Error("已配置的独立审查尚未完成，不能跳过审查标记通过。");}
+        if (reviews.some(run => run.findings.some(finding => finding.severity === "blocking")) && (input.reviewNotes?.trim().length ?? 0) < 16) {
+          throw new Error("存在阻塞審查意見，总负责人 必須記錄驗收的具體證據和理由。");
+        }
       }
-      const last = [...task.runs].reverse().find(run => run.role === "reviewer");
-      if (input.status === "succeeded" && last?.findings.some(f => f.severity === "blocking") && (input.reviewNotes?.trim().length ?? 0) < 16) {throw new Error("存在阻塞审查意见，主 Codex 必须记录不阻塞验收的具体证据和理由。");}
       task.state = input.status; task.evidence = input.evidence; task.reason = input.reviewNotes ?? ""; await this.persist(task); return structuredClone(task);
     });
   }
@@ -339,7 +490,8 @@ export class AgentRunner {
     });
     try {
       for (const task of this.cache.values()) {for (const run of task.runs) {
-        if (run.binding.tool !== "codex" || run.codexHome !== home || !pending(run)) {continue;}
+        const editorActive = run.cagePolish?.binding.tool === "codex" && ["queued", "running"].includes(run.cagePolish.state) && run.cagePolish.codexHome === home;
+        if ((!editorActive && (run.binding.tool !== "codex" || run.codexHome !== home)) || !pending(run)) {continue;}
         if (run.state === "unknown") {throw new Error("Codex 执行任务结果未知，切号前必须核实。");}
         run.authPaused = true;
         this.stops.set(run.id, "账号切换已停止当前 Codex 调用，等待主会话按明确 ID 续接。");

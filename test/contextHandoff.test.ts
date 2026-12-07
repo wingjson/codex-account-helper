@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { ContextHandoff, summaryPrompt, type HandoffRecord, type HandoffSnapshot, type HandoffPorts } from "../src/contextHandoff";
+import { ContextHandoff, handoffTitle, nextHandoffTitle, summaryPrompt, type HandoffRecord, type HandoffSnapshot, type HandoffPorts } from "../src/contextHandoff";
 
 const oldId = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb";
 const newId = "cccccccc-1111-2222-3333-dddddddddddd";
@@ -7,7 +7,7 @@ function setup() {
   let saved: HandoffRecord | undefined;
   let enabled = true;
   const snapshot: HandoffSnapshot = {
-    id: oldId, logPath: "C:/codex/rollout.jsonl", cwd: "E:/project", caughtUp: true, recentUserMessages: [],
+    id: oldId, title: "自动切换 Codex", logPath: "C:/codex/rollout.jsonl", cwd: "E:/project", caughtUp: true, recentUserMessages: [],
     compaction: 4, historicalCompaction: 4, cutoff: 100, compactionTurnId: "work", turnId: "work", running: false,
     outcome: "completed", settings: {
       cwd: "E:/project", model: "test-model", effort: "xhigh", approvalPolicy: "never",
@@ -18,9 +18,14 @@ function setup() {
   const ports: HandoffPorts = {
     allowed: () => enabled,
     load: async () => saved && structuredClone(saved),
+    legacyCancelledAt: vi.fn(async () => 0),
     save: async row => { saved = structuredClone(row); },
     snapshot: async () => structuredClone(snapshot),
     startSummary: vi.fn(async () => "summary-turn"),
+    prepareCreation: async (row, title) => {
+      saved = { ...row, phase: "creating", targetTitle: await nextHandoffTitle(title, []) };
+      return structuredClone(saved);
+    },
     create: vi.fn(async () => newId),
     open: vi.fn(async () => {}),
     startContinuation: vi.fn(async () => "new-turn"),
@@ -40,6 +45,39 @@ function summary(s: ReturnType<typeof setup>, status = "continue") {
 }
 
 describe("first compaction handoff", () => {
+  it.each([false, true])("arms previously compacted work only after confirmed user activity, saved watcher=%s", async savedWatcher => {
+    const s = setup();
+    if (savedWatcher) await s.ports.save({ version: 1, id: oldId, phase: "watching", baseline: 4, cutoff: 100 });
+    else await s.engine.step(oldId);
+    expect(s.ports.startSummary).not.toHaveBeenCalled();
+    s.snapshot.running = true; s.snapshot.outcome = "active"; s.snapshot.turnId = "current-work";
+    await s.engine.step(oldId);
+    expect(s.row()).toMatchObject({ phase: "pending", sourceTurnId: "current-work", baseline: 4, cutoff: 100 });
+    expect(s.ports.startSummary).not.toHaveBeenCalled();
+    s.snapshot.running = false; s.snapshot.outcome = "completed";
+    await s.engine.step(oldId);
+    expect(s.ports.startSummary).toHaveBeenCalledExactlyOnceWith(oldId, summaryPrompt, s.snapshot.settings, "current-work");
+  });
+  it("registers already compacted work that is active when first observed", async () => {
+    const s = setup();
+    s.snapshot.running = true; s.snapshot.outcome = "active";
+    await s.engine.step(oldId);
+    expect(s.row()).toMatchObject({ phase: "pending", sourceTurnId: "work" });
+    expect(s.ports.startSummary).not.toHaveBeenCalled();
+  });
+  it.each(["completed", "stopped", "paused", "archived", "unknown", "goal", "unread", "no-turn", "no-compaction"])("does not arm historical compaction for %s", async reason => {
+    const s = setup();
+    await s.ports.save({ version: 1, id: oldId, phase: "watching", baseline: 4, cutoff: 100 });
+    s.snapshot.running = true; s.snapshot.outcome = "active";
+    if (["completed", "stopped", "paused", "archived", "unknown"].includes(reason)) s.snapshot.outcome = reason as HandoffSnapshot["outcome"];
+    if (reason === "goal") s.snapshot.goalStatus = "active";
+    if (reason === "unread") s.snapshot.caughtUp = false;
+    if (reason === "no-turn") s.snapshot.turnId = undefined;
+    if (reason === "no-compaction") s.snapshot.compaction = 0;
+    await s.engine.step(oldId);
+    expect(s.row().phase).toBe("watching");
+    expect(s.ports.startSummary).not.toHaveBeenCalled();
+  });
   it.each([true, false])("compares native directory identity without changing settings, same directory=%s", async same => {
     const s = setup();
     s.snapshot.cwd = "\\\\?\\" + s.snapshot.cwd + (same ? "" : "/different");
@@ -102,6 +140,7 @@ describe("first compaction handoff", () => {
     expect(s.ports.create).toHaveBeenCalledWith(s.snapshot.settings);
     expect(s.ports.open).toHaveBeenCalledWith(oldId, newId);
     expect(s.ports.startContinuation).toHaveBeenCalledWith(newId, expect.stringContaining("existing-task"), s.snapshot.settings);
+    expect(vi.mocked(s.ports.startContinuation).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(s.ports.open).mock.invocationCallOrder[0]!);
     expect(s.row()).toMatchObject({ phase: "done", targetId: newId, targetTurnId: "new-turn" });
     await new ContextHandoff(s.ports).step(oldId);
     expect(s.ports.create).toHaveBeenCalledTimes(1);
@@ -114,6 +153,34 @@ describe("first compaction handoff", () => {
     expect(s.ports.startSummary).not.toHaveBeenCalled();
   });
 
+  it("records the cancelled compaction count and waits for a different one even after reload", async () => {
+    const s = setup(); await s.engine.step(oldId);
+    s.snapshot.compaction++; s.snapshot.outcome = "stopped";
+    await s.engine.step(oldId);
+    expect(s.row()).toMatchObject({ phase: "cancelled", cancelledThrough: 5 });
+    const reloaded = new ContextHandoff(s.ports);
+    s.snapshot.outcome = "completed"; s.snapshot.turnId = "new-work";
+    await reloaded.step(oldId);
+    expect(s.ports.startSummary).not.toHaveBeenCalled();
+    s.snapshot.compaction++; s.snapshot.compactionTurnId = "new-work";
+    s.snapshot.outcome = "active"; s.snapshot.running = true;
+    await reloaded.step(oldId);
+    expect(s.row()).toMatchObject({ phase: "pending", sourceTurnId: "new-work" });
+    expect(s.ports.startSummary).not.toHaveBeenCalled();
+    s.snapshot.outcome = "completed"; s.snapshot.running = false;
+    await reloaded.step(oldId);
+    expect(s.ports.startSummary).toHaveBeenCalledExactlyOnceWith(oldId, summaryPrompt, s.snapshot.settings, "new-work");
+    expect(s.ports.legacyCancelledAt).not.toHaveBeenCalled();
+  });
+
+  it("keeps a cancelled record with an existing target even after a newer compaction", async () => {
+    const s = setup();
+    await s.ports.save({ version: 1, id: oldId, phase: "cancelled", baseline: 2, cutoff: 100, cancelledThrough: 3, targetId: newId });
+    await s.engine.step(oldId);
+    expect(s.row()).toMatchObject({ phase: "cancelled", targetId: newId });
+    expect(s.ports.startSummary).not.toHaveBeenCalled();
+  });
+
   it("waits for caught-up logs, an explicitly idle owner and inactive goal", async () => {
     const s = setup(); await s.engine.step(oldId); s.snapshot.compaction++;
     s.snapshot.caughtUp = false; await s.engine.step(oldId);
@@ -122,11 +189,51 @@ describe("first compaction handoff", () => {
     expect(s.ports.startSummary).not.toHaveBeenCalled();
   });
 
-  it("cancels if the user has started a different source turn", async () => {
+  it("keeps the handoff pending for the latest user turn instead of abandoning it after summary", async () => {
     const s = setup(); await compact(s); summary(s); s.snapshot.turnId = "user-new-turn";
+    s.snapshot.running = true; s.snapshot.outcome = "active";
     await s.engine.step(oldId);
     expect(s.ports.create).not.toHaveBeenCalled();
-    expect(s.row().phase).toBe("cancelled");
+    expect(s.row()).toMatchObject({ phase: "pending", sourceTurnId: "user-new-turn" });
+    expect(s.row().summaryTurnId).toBeUndefined();
+    s.snapshot.running = false; s.snapshot.outcome = "completed";
+    await s.engine.step(oldId);
+    expect(s.ports.startSummary).toHaveBeenLastCalledWith(oldId, summaryPrompt, s.snapshot.settings, "user-new-turn");
+  });
+
+  it("waits when a confirmed summary has not appeared in the source log yet", async () => {
+    const s = setup(); await compact(s);
+    await s.engine.step(oldId); await s.engine.step(oldId);
+    expect(s.row()).toMatchObject({ phase: "summarizing", summaryTurnId: "summary-turn" });
+    expect(s.ports.startSummary).toHaveBeenCalledTimes(1);
+    expect(s.ports.create).not.toHaveBeenCalled();
+    summary(s); await s.engine.step(oldId);
+    expect(s.row().phase).toBe("done");
+  });
+
+  it("keeps the related title stable across retries and avoids stacking continuation prefixes", async () => {
+    const date = new Date(2026, 10, 17, 12);
+    expect(handoffTitle("自动切换 Codex", date)).toBe("2026-11-17 续接 · 自动切换 Codex");
+    expect(handoffTitle("2026-11-16 续接 · 自动切换 Codex", date)).toBe("2026-11-17 续接 · 自动切换 Codex");
+    expect(handoffTitle("2026-11-16 续接 3 · 自动切换 Codex", date)).toBe("2026-11-17 续接 · 自动切换 Codex");
+    const s = setup(); await compact(s); summary(s); await s.engine.step(oldId);
+    expect(s.row().targetTitle).toMatch(/^\d{4}-\d{2}-\d{2} 续接 1 · 自动切换 Codex$/);
+  });
+
+  it("numbers the day's continuations after legacy entries and resets for a new day", async () => {
+    const legacy: HandoffRecord = {
+      version: 1, id: oldId, baseline: 0, cutoff: 0, phase: "done", targetId: newId,
+      targetTitle: "2026-11-17 续接 · 自动切换 Codex",
+    };
+    const reserved: HandoffRecord = {
+      ...legacy, phase: "creating", targetId: undefined, targetTitle: "2026-11-17 续接 2 · 另一个主题",
+    };
+    const previous = [legacy, { ...legacy, phase: "pending" as const, targetId: undefined }];
+    await expect(nextHandoffTitle("2026-11-17 续接 · 新主题", previous)).resolves.toBe("2026-11-17 续接 2 · 新主题");
+    await expect(nextHandoffTitle("2026-11-17 续接 · 新主题", [...previous, reserved])).resolves.toBe("2026-11-17 续接 3 · 新主题");
+    const long = await nextHandoffTitle(handoffTitle("长".repeat(160), new Date(2026, 10, 18, 12)), [...previous, reserved]);
+    expect(long).toHaveLength(160);
+    expect(long).toMatch(/^2026-11-18 续接 1 · 长+$/);
   });
 
   it("keeps an unsubmitted handoff pending across a new user turn and summarizes the latest completed turn", async () => {
@@ -142,16 +249,35 @@ describe("first compaction handoff", () => {
     expect(s.ports.startSummary).toHaveBeenCalledExactlyOnceWith(oldId, summaryPrompt, s.snapshot.settings, "latest-work");
   });
 
-  it("rechecks the source after opening the new conversation before sending", async () => {
+  it.each(["ready", "created"] as const)("preserves %s if the source status disappears during the final check", async phase => {
     const s = setup(); await compact(s); summary(s);
-    vi.mocked(s.ports.open).mockImplementation(async () => { s.snapshot.turnId = "user-new-turn"; });
+    const snapshot = vi.spyOn(s.ports, "snapshot");
+    if (phase === "ready") snapshot.mockResolvedValueOnce(structuredClone(s.snapshot))
+      .mockResolvedValueOnce({ ...s.snapshot, running: undefined, outcome: "unknown" });
+    else vi.mocked(s.ports.create).mockImplementation(async () => {
+      snapshot.mockResolvedValueOnce({ ...s.snapshot, caughtUp: false }); return newId;
+    });
+    await s.engine.step(oldId);
+    expect(s.row().phase).toBe(phase);
+    expect(s.ports.startContinuation).not.toHaveBeenCalled();
+    await new ContextHandoff(s.ports).step(oldId);
+    expect(s.row()).toMatchObject({ phase: "done", targetId: newId });
+    expect(s.ports.startSummary).toHaveBeenCalledTimes(1);
+    expect(s.ports.create).toHaveBeenCalledTimes(1);
+    expect(s.ports.startContinuation).toHaveBeenCalledTimes(1);
+    expect(s.ports.open).toHaveBeenCalledTimes(1);
+  });
+
+  it("rechecks the source after creating the new conversation before sending", async () => {
+    const s = setup(); await compact(s); summary(s);
+    vi.mocked(s.ports.create).mockImplementation(async () => { s.snapshot.turnId = "user-new-turn"; return newId; });
     await s.engine.step(oldId);
     expect(s.ports.startContinuation).not.toHaveBeenCalled();
     expect(s.row().phase).toBe("cancelled");
   });
-  it.each(["blocked", "paused", "budget_limited", "usage_limited"])("honors a goal becoming %s during opening", async status => {
+  it.each(["blocked", "paused", "budget_limited", "usage_limited"])("honors a goal becoming %s during creation", async status => {
     const s = setup(); await compact(s); summary(s);
-    vi.mocked(s.ports.open).mockImplementation(async () => { s.snapshot.goalStatus = status; });
+    vi.mocked(s.ports.create).mockImplementation(async () => { s.snapshot.goalStatus = status; return newId; });
     await s.engine.step(oldId);
     expect(s.ports.startContinuation).not.toHaveBeenCalled();
   });
@@ -189,9 +315,21 @@ describe("first compaction handoff", () => {
 
   it("honors disabling during an in-flight handoff", async () => {
     const s = setup(); await compact(s); summary(s);
-    vi.mocked(s.ports.open).mockImplementation(async () => { s.disable(); });
+    vi.mocked(s.ports.create).mockImplementation(async () => { s.disable(); return newId; });
     await s.engine.step(oldId);
     expect(s.ports.startContinuation).not.toHaveBeenCalled();
+  });
+
+  it("retries only opening after a confirmed first turn, including a reload", async () => {
+    const s = setup(); await compact(s); summary(s);
+    vi.mocked(s.ports.open).mockRejectedValueOnce(new Error("page not ready"));
+    await expect(s.engine.step(oldId)).rejects.toThrow("page not ready");
+    expect(s.row()).toMatchObject({ phase: "sent", targetId: newId, targetTurnId: "new-turn" });
+    await new ContextHandoff(s.ports).step(oldId);
+    expect(s.row().phase).toBe("done");
+    expect(s.ports.open).toHaveBeenCalledTimes(2);
+    expect(s.ports.create).toHaveBeenCalledTimes(1);
+    expect(s.ports.startContinuation).toHaveBeenCalledTimes(1);
   });
 
   it("passes completed/blocked summaries with an explicit instruction to wait", async () => {

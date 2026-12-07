@@ -50,7 +50,7 @@ export async function stopProcess(child: ChildProcessWithoutNullStreams): Promis
 }
 
 /** 读取工具元数据命令；输入原生入口/argv/工作目录；返回 stdout；超时/非零退出时抛不含输出的 Error。 */
-export async function metadata(command: string, args: string[], cwd?: string, launcher: Launcher = launch, env?: NodeJS.ProcessEnv): Promise<string> {
+export async function metadata(command: string, args: string[], cwd?: string, launcher: Launcher = launch, env?: NodeJS.ProcessEnv, input?: string): Promise<string> {
   const child = launcher(command, args, { cwd, env, windowsHide: true, detached: true });
   let output = "";
   let overflow = false;
@@ -59,7 +59,8 @@ export async function metadata(command: string, args: string[], cwd?: string, la
     else {output += chunk.toString("utf8");}
   });
   child.stderr.resume();
-  child.stdin.end();
+  child.stdin.on("error", () => { /* close/error reports the outcome */ });
+  child.stdin.end(input);
   const timer = setTimeout(() => { void stopProcess(child); }, 15000);
   try {
     return await new Promise<string>((resolve, reject) => {
@@ -73,26 +74,40 @@ export interface JsonProgress {
   /** 当前完整结果和已确认终态。 */ text: string; terminal: WorkerResult | null;
 }
 
+interface JsonWorkerRuntime {
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  startMarker: string;
+  stop(child: ChildProcessWithoutNullStreams): Promise<boolean>;
+}
+
 /** 驱动 CLI JSONL；输入调用/argv/解码器/事件回调；返回拥有进程的句柄；启动错误抛出，协议失败成为结果。 */
-export async function jsonWorker(request: WorkerRequest, args: string[], decode: (value: unknown, state: JsonProgress) => void, launcher: Launcher): Promise<WorkerHandle> {
+export async function jsonWorker(request: WorkerRequest, args: string[], decode: (value: unknown, state: JsonProgress) => void, launcher: Launcher, runtime?: JsonWorkerRuntime): Promise<WorkerHandle> {
   await checkExecutable(request.profile.command);
   const child = launcher(request.profile.command, args, {
-    cwd: request.task.project.root, windowsHide: true, detached: true,
-    env: { ...process.env, CODEX_TEAM_JOB_ID: request.run.id, ...(request.profile.codexHome ? { CODEX_HOME: request.profile.codexHome } : {}) },
+    cwd: runtime?.cwd ?? request.task.project.root, windowsHide: true, detached: true,
+    env: { ...(runtime?.env ?? process.env), CODEX_TEAM_JOB_ID: request.run.id, ...(!runtime && request.profile.codexHome ? { CODEX_HOME: request.profile.codexHome } : {}) },
   });
   if (!child.pid) {throw new Error("执行进程未启动。");}
   let cancelled = false;
+  let stopping: Promise<boolean> | undefined;
+  const stop = (): Promise<boolean> => stopping ??= (runtime?.stop ?? stopProcess)(child).catch(() => false);
   let buffer = "", stderr = "";
   const decoder = new StringDecoder("utf8");
   const state: JsonProgress = { text: "", terminal: null };
+  let readingJson = runtime === undefined;
   const parse = (line: string): void => {
+    if (!readingJson) {
+      readingJson = line.trim() === runtime?.startMarker;
+      return;
+    }
     if (!line.trim()) {return;}
     try { const value: unknown = JSON.parse(line); decode(value, state); }
-    catch { state.terminal = { state: "unknown", text: state.text, reason: "工具返回无效 JSON 事件。" }; void stopProcess(child); }
+    catch { state.terminal = { state: "unknown", text: state.text, reason: "工具返回无效 JSON 事件。" }; void stop(); }
   };
   child.stdout.on("data", (chunk: Buffer) => {
     buffer += decoder.write(chunk);
-    if (buffer.length > 1024 * 1024) { state.terminal = { state: "failed", text: "", reason: "工具单条输出超过限制。" }; void stopProcess(child); return; }
+    if (buffer.length > 1024 * 1024) { state.terminal = { state: "failed", text: "", reason: "工具单条输出超过限制。" }; void stop(); return; }
     let end: number;
     while ((end = buffer.indexOf("\n")) >= 0) { const line = buffer.slice(0, end); buffer = buffer.slice(end + 1); parse(line); }
   });
@@ -101,9 +116,16 @@ export async function jsonWorker(request: WorkerRequest, args: string[], decode:
     child.once("error", () => resolve({ state: "failed", text: state.text, reason: "工具进程启动失败。" }));
     child.once("close", code => {
       buffer += decoder.end(); parse(buffer);
+      if (runtime && stopping) {
+        void stopping.then(stopped => resolve(stopped
+          ? (cancelled ? { state: "cancelled", text: state.text, reason: "已取消並停止執行。" } : state.terminal ?? { state: "failed", text: "", reason: "Cage 呼叫已停止。" })
+          : { state: "unknown", text: "", reason: "無法確認 Cage 客機的呼叫已停止。" }));
+        return;
+      }
       if (cancelled) { resolve({ state: "cancelled", text: state.text, reason: "已取消并停止执行进程。" }); return; }
       const terminal = state.terminal;
       if (terminal && !(terminal.state === "succeeded" && code !== 0)) { resolve(terminal); return; }
+      if (runtime) { resolve({ state: "unknown", text: "", reason: "Cage 未回報可靠的完成結果。" }); return; }
       resolve({ state: code === 0 ? "unknown" : "failed", text: state.text, reason: diagnostic(stderr || "工具没有给出可靠完成结果。") });
     });
   });
@@ -111,7 +133,7 @@ export async function jsonWorker(request: WorkerRequest, args: string[], decode:
   child.stdin.end(request.run.prompt);
   return {
     pid: child.pid, done,
-    async cancel(): Promise<boolean> { cancelled = true; return stopProcess(child); },
+    async cancel(): Promise<boolean> { cancelled = true; return stop(); },
   };
 }
 

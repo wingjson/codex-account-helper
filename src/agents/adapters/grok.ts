@@ -6,16 +6,39 @@ import { localTimeContext } from "../localTimeContext";
 import type { Capabilities, ToolProfile, WorkerAdapter, WorkerEvent, WorkerHandle, WorkerRequest, WorkerResult } from "../contracts";
 import { checkExecutable, diagnostic, event, field, launch, stopProcess, type Launcher } from "./process";
 
-/** 从协商的 session 配置中读取可选模型与 effort；输入 session；返回能力列表；不抛异常。 */
-function choices(session: Pick<NewSessionResponse, "configOptions">): Capabilities["models"] {
-  const model = session.configOptions?.find(x => x.category === "model" || x.id === "model");
-  const effort = session.configOptions?.find(x => x.category === "thought_level" || x.id === "reasoning_effort");
-  const values = (option: unknown): string[] => {
-    const rows = record(option)?.["options"];
-    if (!Array.isArray(rows)) {return [];}
-    return rows.flatMap(row => { const value = field(row, "value"); const nested = record(row)?.["options"]; return value ? [value] : Array.isArray(nested) ? nested.map(x => field(x, "value")).filter((x): x is string => !!x) : []; });
-  };
-  return values(model).map(id => ({ id, efforts: values(effort) }));
+type Options = NonNullable<NewSessionResponse["configOptions"]>;
+type Category = "model" | "thought_level";
+
+/** Find the live ACP control by category or its known protocol ID. */
+function option(options: Options, category: Category): Options[number] | undefined {
+  const id = category === "model" ? "model" : "reasoning_effort";
+  return options.find(entry => entry.category === category || entry.id === id);
+}
+
+/** Read selectable values, including grouped ACP options. */
+function values(option: unknown): string[] {
+  const rows = record(option)?.["options"];
+  if (!Array.isArray(rows)) {return [];}
+  return rows.flatMap(row => {
+    const value = field(row, "value"), nested = record(row)?.["options"];
+    return value ? [value] : Array.isArray(nested) ? nested.map(entry => field(entry, "value")).filter((entry): entry is string => Boolean(entry)) : [];
+  });
+}
+
+/** Read per-model effort metadata, using the session controls only for the active model. */
+function choices(session: NewSessionResponse): Capabilities["models"] {
+  const options = session.configOptions ?? [];
+  const model = option(options, "model");
+  const catalog = record(record(session)?.["models"])?.["availableModels"];
+  const entries: unknown[] = Array.isArray(catalog) ? catalog : [];
+  return values(model).map(id => {
+    const metadata = record(record(entries.find(entry => field(entry, "modelId") === id))?.["_meta"]);
+    const efforts = metadata?.["reasoningEfforts"];
+    if (metadata?.["supportsReasoningEffort"] === false) {return { id, efforts: [] };}
+    return { id, efforts: Array.isArray(efforts)
+      ? efforts.map(entry => field(entry, "value")).filter((entry): entry is string => Boolean(entry))
+      : field(model, "currentValue") === id ? values(option(options, "thought_level")) : [] };
+  });
 }
 
 /** 检查工具请求位置位于项目内；输入 permission 与根目录；返回是否可批准；不抛异常。 */
@@ -38,7 +61,11 @@ export class GrokAdapter implements WorkerAdapter {
     const timer = setTimeout(() => { opened.connection.close(new Error("Grok 会话设置超时。")); void stopProcess(opened.child); }, this.setupMilliseconds);
     try {
       const session = await opened.connection.agent.request(methods.agent.session.new, { cwd: root, mcpServers: [], _meta: { rules: localTimeContext() } });
-      return { tool: "grok", command: profile.command, available: true, detail: "来自 Grok ACP 认证后的实际会话能力。", models: choices(session), reviewSupported: true };
+      const models = choices(session);
+      if (!models.length) {throw new Error("Grok ACP 未返回模型，请检查原生登录后刷新。");}
+      const defaultModel = field(option(session.configOptions ?? [], "model"), "currentValue");
+      return { tool: "grok", command: profile.command, available: true, detail: "模型和思考强度来自 Grok ACP，登录或更新后可重新刷新。",
+        models, ...(defaultModel && models.some(entry => entry.id === defaultModel) ? { defaultModel } : {}), reviewSupported: true };
     } finally { clearTimeout(timer); opened.connection.close(); await stopProcess(opened.child); }
   }
 
@@ -89,15 +116,17 @@ export class GrokAdapter implements WorkerAdapter {
       const sessionId = request.resumeSession ?? ("sessionId" in session ? session.sessionId : null);
       if (!sessionId || typeof sessionId !== "string") {throw new Error("Grok 没有返回明确会话 ID。");}
       event(emit, "session", sessionId);
+      let options = session.configOptions ?? [];
       for (const [category, wanted] of [["model", request.run.binding.model], ["thought_level", request.run.binding.effort]] as const) {
         if (!wanted) {continue;}
-        const option = session.configOptions?.find(x => x.category === category);
-        const candidates = choices(session);
-        const valid = category === "model" ? candidates.some(x => x.id === wanted) : candidates.some(x => x.efforts.includes(wanted));
-        if (!option || !valid) {throw new Error(`Grok 不支持所选${category === "model" ? "模型" : "思考等级"}：${wanted}`);}
-        await connection.agent.request(methods.agent.session.setConfigOption, { sessionId, configId: option.id, value: wanted });
+        const control = option(options, category);
+        const label = category === "model" ? "模型" : "思考强度";
+        if (!control || !values(control).includes(wanted)) {throw new Error("Grok 不支持所选" + label + "：" + wanted);}
+        const applied = await connection.agent.request(methods.agent.session.setConfigOption, { sessionId, configId: control.id, value: wanted });
+        options = applied.configOptions;
+        if (field(option(options, category), "currentValue") !== wanted) {throw new Error("Grok 未确认所选" + label + "：" + wanted);}
       }
-      const model = request.run.binding.model ?? session.configOptions?.find(x => x.category === "model")?.currentValue;
+      const model = field(option(options, "model"), "currentValue");
       if (typeof model === "string") {event(emit, "model", model);}
       clearTimeout(setupTimer);
       const prompt = connection.agent.request(methods.agent.session.prompt, { sessionId, prompt: [{ type: "text", text: localTimeContext() }, { type: "text", text: request.run.prompt }] });

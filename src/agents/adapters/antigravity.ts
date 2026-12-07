@@ -3,6 +3,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { client, methods, ndJsonStream, type NewSessionResponse, type RequestPermissionRequest } from "@agentclientprotocol/sdk";
 import { record } from "../../models";
 import { localTimeContext } from "../localTimeContext";
+import { neonModelPattern } from "../contracts";
 import type { Capabilities, ToolProfile, WorkerAdapter, WorkerEvent, WorkerHandle, WorkerRequest, WorkerResult } from "../contracts";
 import { checkExecutable, diagnostic, event, field, jsonWorker, launch, stopProcess, type Launcher } from "./process";
 
@@ -54,15 +55,30 @@ export class AntigravityAdapter implements WorkerAdapter {
   }
 
   /** 通过原生受限 JSONL 做只读审查；输入角色与回调；返回受守护句柄；启动错误抛出，权限软拒绝不能判成功。 */
-  private review(request: WorkerRequest, emit: (event: WorkerEvent) => void): Promise<WorkerHandle> {
+  private async review(request: WorkerRequest, emit: (event: WorkerEvent) => void): Promise<WorkerHandle> {
     // 当前 native ACP 不采用前置 --settings；headless 的 Ask 已通过真实写入拒绝测试。
-    // 只覆盖本轮 ask，不覆盖用户 deny/allow；无交互的 headless 自动拒绝这些操作。
-    const settings = { permissions: { ask: ["write_file(*)", "command(*)", "unsandboxed(*)", "mcp(*)", "execute_url(*)"] } };
+    // 完整命令匹配避免把额外选项、重定向或第二条命令一并放行。
+    const queryReview = request.run.role !== "cageEditor";
+    const queries = ["rg --files", "git --no-optional-locks -c core.fsmonitor=false status --short",
+      "git --no-pager diff --no-ext-diff --no-textconv", "git --no-pager diff --cached --no-ext-diff --no-textconv"];
+    const ask = ["write_file(*)", "unsandboxed(*)", "mcp(*)", "execute_url(*)"];
+    const settings = queryReview
+      ? { toolPermission: "request-review", permissions: { ask, allow: queries.map(query => `command(regex:^${query.replaceAll(".", "[.]")}$)`) } }
+      : { permissions: { ask: [...ask, "command(*)"] } };
     const args = ["--settings", JSON.stringify(settings), "--input-format", "stream-json", "--output-format", "stream-json", "--mode", "plan"];
-    if (request.run.binding.model) {args.push("--model", request.run.binding.model);}
+    let model = request.run.binding.model;
+    if (!queryReview && model === "neon") {
+      const capabilities = await this.probe(request.profile);
+      const models = capabilities.models.filter(entry => neonModelPattern.test(entry.id));
+      const selected = models.find(entry => entry.id === model) ?? models.find(entry => entry.id === capabilities.defaultModel) ?? (models.length === 1 ? models[0] : undefined);
+      if (!selected) {throw new Error("旧配置中的 neon 无法匹配到唯一模型，请在 Cage 话术润色中重新选择 Antigravity 模型。");}
+      model = selected.id;
+    }
+    if (model) {args.push("--model", model);}
     if (request.run.binding.effort) {args.push("--effort", request.run.binding.effort);}
     if (request.resumeSession) {args.push("--conversation", request.resumeSession);}
-    const input = { event: "user", message: { content: `${localTimeContext()}\n${request.run.prompt}` } };
+    const queryHint = queryReview ? `\nAvailable read-only inspection commands (use exactly as shown):\n${queries.join("\n")}\nUse the native read and search tools for individual files.` : "";
+    const input = { event: "user", message: { content: `${localTimeContext()}${queryHint}\n${request.run.prompt}` } };
     let denied = false;
     return jsonWorker({ ...request, run: { ...request.run, prompt: JSON.stringify(input) + "\n" } }, args, (value, state) => {
       if (state.terminal) {return;}
@@ -112,13 +128,14 @@ export class AntigravityAdapter implements WorkerAdapter {
     try {
       const session = await opened.connection.agent.request(methods.agent.session.new, { cwd: process.cwd(), mcpServers: [] });
       let options = session.configOptions ?? [];
+      const defaultModel = field(option(options, "model"), "currentValue");
       const models: Capabilities["models"] = [];
       for (const id of values(option(options, "model"))) {
         options = await this.select(opened.connection, session.sessionId, options, "model", id);
         models.push({ id, efforts: values(option(options, "thought_level")) });
       }
       if (!models.length) {throw new Error("Antigravity 未提供可选模型，请在官方插件核对登录与模型授权。");}
-      return { tool: "antigravity", command: profile.command, available: true, detail: "沿用 Antigravity 插件登录；模型和等级来自原生会话，实际推理授权由服务端判断。", models, reviewSupported: true };
+      return { tool: "antigravity", command: profile.command, available: true, detail: "沿用 Antigravity 插件登录；模型和等级来自原生会话，实际推理授权由服务端判断。", models, ...(defaultModel && models.some(entry => entry.id === defaultModel) ? { defaultModel } : {}), reviewSupported: true };
     } finally { clearTimeout(timer); opened.connection.close(); if (!await stopProcess(opened.child)) {throw new Error("无法核实 Antigravity 能力探测进程已停止。");} }
   }
 

@@ -13,7 +13,7 @@ const finalPlan = 'Implement the requested C1 behavior in work.txt and run the s
 const decisionNotes = 'No blocking findings; retain the requested scope and verify C1 before acceptance.';
 const blocking = { criterionId: 'C1', severity: 'blocking' as const, description: 'The plan omits failure handling.', evidence: 'Draft only describes the success path.' };
 
-async function setup(options: { planReview?: boolean; reviewer?: RoleBinding | null; planReviewer?: RoleBinding | null; hold?: boolean; noSession?: boolean; results?: WorkerResult[]; reworks?: number } = {}) {
+async function setup(options: { planReview?: boolean; reviewer?: RoleBinding | null; planReviewer?: RoleBinding | null; planReviewer2?: RoleBinding | null; hold?: boolean; noSession?: boolean; results?: WorkerResult[]; reworks?: number } = {}) {
   const base = await mkdtemp(join(tmpdir(), 'helper-plan-review-')); roots.push(base);
   const root = join(base, 'project'); await mkdir(root); await writeFile(join(root, 'work.txt'), 'existing user content');
   const store = new AgentStore(join(base, 'private'));
@@ -21,7 +21,8 @@ async function setup(options: { planReview?: boolean; reviewer?: RoleBinding | n
     ...emptySettings(), enabled: true, executor: { ...binding, tool: 'grok' },
     reviewer: options.reviewer === undefined ? binding : options.reviewer,
     ...(Object.hasOwn(options, 'planReviewer') ? { planReviewer: options.planReviewer } : {}),
-    tools: { codex: process.execPath, claude: process.execPath, grok: process.execPath },
+    ...(options.planReviewer2 ? { planReviewer2: options.planReviewer2 } : {}),
+    tools: { codex: process.execPath, claude: process.execPath, grok: process.execPath, "claude-cage": process.execPath },
     limits: { reworks: options.reworks ?? 2, runMinutes: 0, taskMinutes: 0 },
   }, 0);
   const requests: WorkerRequest[] = [];
@@ -30,6 +31,9 @@ async function setup(options: { planReview?: boolean; reviewer?: RoleBinding | n
     async probe(profile) { return { tool: 'codex', command: profile.command, available: true, detail: 'fixture', models: [], reviewSupported: true }; },
     async start(request, emit) {
       requests.push(request); if (!options.noSession) { emit({ kind: 'session', text: `session-${requests.length}`, time: Date.now() }); }
+      if (request.run.role === 'cageEditor') {
+        return { pid: process.pid, done: Promise.resolve({ state: 'succeeded' as const, text: '這次想請你幫忙看一下方案草稿，有哪些錯誤情況要補上，也麻煩指出來。', reason: '' }), async cancel() { return true; } };
+      }
       const done = new Promise<WorkerResult>(resolve => {
         release = resolve;
         if (!options.hold) {
@@ -41,7 +45,7 @@ async function setup(options: { planReview?: boolean; reviewer?: RoleBinding | n
       return { pid: process.pid, done, async cancel() { release({ state: 'cancelled', text: '', reason: 'fixture stopped' }); return true; } };
     },
   };
-  const runner = new AgentRunner(store, { codex: adapter, claude: adapter, grok: adapter }); await runner.initialize();
+  const runner = new AgentRunner(store, { codex: adapter, claude: adapter, grok: adapter, antigravity: adapter, "claude-cage": adapter }); await runner.initialize();
   const input = { root, goal: 'Implement C1', scope: ['work.txt'], criteria: [{ id: 'C1', description: 'Requested behavior works' }], ...(options.planReview === undefined ? {} : { planReview: options.planReview }) };
   return { root, store, config, runner, requests, input, release: (value: WorkerResult) => release(value) };
 }
@@ -54,6 +58,31 @@ function executionInput(taskId: string, stepKey = 'execute') { return { taskId, 
 afterEach(async () => { vi.restoreAllMocks(); for (const root of roots.splice(0)) { await rm(root, { recursive: true, force: true }); } });
 
 describe('parent-finalized plan review', () => {
+  it('requires both independent planning reviews and considers the first reviewer’s blockers at finalization', async () => {
+    const { runner, input, requests, store } = await setup({
+      planReview: true, planReviewer: binding,
+      planReviewer2: { ...binding, tool: 'claude-cage' },
+      results: [{ state: 'succeeded', text: JSON.stringify({ findings: [blocking] }), reason: '' }],
+    });
+    const task = await runner.createTask(input);
+    const cage = { ...reviewInput(task.id, 'cage-plan'), role: 'planReviewer2' as const, cageBrief: '這次想請你幫忙確認草稿有沒有涵蓋錯誤情況。' };
+    expect(task.planReviewRoles).toEqual(['planReviewer', 'planReviewer2']);
+    await expect(runner.runRole(cage)).rejects.toThrow(/第一位/);
+    const first = await runner.runRole(reviewInput(task.id)); await finished(runner, task.id, first.id);
+    await expect(runner.finalizePlan({ taskId: task.id, reviewRunId: first.id, finalPlan, decisionNotes })).rejects.toThrow(/所有规划/);
+    await expect(runner.runRole(reviewInput(task.id, 'repeat-first'))).rejects.toThrow(/每位/);
+    const second = await runner.runRole(cage); expect(second.binding.tool).toBe('claude-cage');
+    expect((await finished(runner, task.id, second.id)).state).toBe('succeeded');
+    const cageRequest = requests.find(request => request.run.binding.tool === 'claude-cage')!;
+    expect(requests[1].run.role).toBe('cageEditor');
+    expect(cageRequest.run.prompt).toContain('方案草稿');
+    expect(cageRequest.run.prompt).not.toContain(cage.prompt);
+    await expect(runner.finalizePlan({ taskId: task.id, reviewRunId: second.id, finalPlan, decisionNotes: 'All concerns were reviewed without identifying the affected requirement.' })).rejects.toThrow(/阻塞意见/);
+    await runner.finalizePlan({ taskId: task.id, reviewRunId: second.id, finalPlan, decisionNotes });
+    expect((await store.task(task.id)).planApproval?.reviewRunId).toBe(second.id);
+    const execute = await runner.runRole(executionInput(task.id)); await finished(runner, task.id, execute.id);
+  });
+
   it('restarts the exact read-only draft when auth switching stopped startup before any session ID arrived', async () => {
     const { runner, input, release, requests } = await setup({ planReview: true, hold: true, noSession: true }); const task = await runner.createTask(input);
     const original = await runner.runRole(reviewInput(task.id)); await runner.getRun(task.id, original.id);
@@ -159,6 +188,20 @@ describe('parent-finalized plan review', () => {
     await expect(runner.finalizePlan({ taskId: task.id, reviewRunId: first.id, finalPlan, decisionNotes })).rejects.toThrow(/最新|过期|未知/);
     await expect(runner.finalizePlan({ taskId: task.id, reviewRunId: second.id, finalPlan, decisionNotes })).rejects.toThrow(/完成|成功|未知/);
     await expect(runner.runRole(executionInput(task.id))).rejects.toThrow(/规划|定稿|未知/);
+  });
+  it('retries an interrupted reviewer on the same draft without charging a round', async () => {
+    const { runner, input } = await setup({ planReview: true, noSession: true, results: [{ state: 'needs_input', text: '', reason: 'permission denied' }] });
+    const task = await runner.createTask(input);
+    const first = await runner.runRole(reviewInput(task.id));
+    expect((await finished(runner, task.id, first.id)).state).toBe('needs_input');
+    const retry = { ...reviewInput(task.id, 'retry'), resumeRunId: first.id };
+    await expect(runner.runRole({ ...retry, prompt: 'another draft' })).rejects.toThrow(/相同/);
+    const second = await runner.runRole(retry);
+    expect((await finished(runner, task.id, second.id)).state).toBe('succeeded');
+    expect((await runner.runRole(retry)).id).toBe(second.id);
+    const final = await runner.runRole(reviewInput(task.id, 'final-review'));
+    expect((await finished(runner, task.id, final.id)).state).toBe('succeeded');
+    await expect(runner.runRole(reviewInput(task.id, 'extra-review'))).rejects.toThrow(/上限/);
   });
   it('limits planning to two rounds independently of zero execution reworks and keeps step keys idempotent', async () => {
     const { runner, input } = await setup({ planReview: true, reworks: 0 }); const task = await runner.createTask(input);

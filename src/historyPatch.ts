@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { rspackVersion } from "./rspackBridge";
 import { record } from "./models";
 
 const binding = "[A-Za-z_$][\\w$]*";
@@ -100,7 +99,10 @@ export async function installOfficialHistory(officialRoot: string): Promise<bool
   const assets = join(officialRoot, "webview", "assets");
   const files = (await readdir(assets, { withFileTypes: true })).filter(entry => entry.isFile()).map(entry => entry.name);
   const pages = files.filter(file => /^new-thread-panel-page-[a-f0-9]+\.js$/.test(file));
-  const rspack = pkg["version"] === rspackVersion;
+  // 同一份原生页面也可能随不同版本发布。核对页头和页面内容，再复用适配。
+  const header = pages.length ? undefined : await optionalText(join(assets, "async/118527.a9c43be0f9.js"));
+  const rspack = header !== undefined && createHash("sha256").update(header).digest("hex") ===
+    "830e7c7698509f5a9b26c4870f5cf6c1b4f0fa15d7da2d71dcd282ce4457dd20";
   if (!rspack && pages.length !== 1) {throw new Error("官方新建历史页面不唯一，未修改文件。");}
   const page = rspack ? "async/154740.1bc16292e3.js" : pages[0]!;
   const file = join(assets, page);

@@ -1,6 +1,8 @@
 import { open, realpath } from "node:fs/promises";
-import { isAbsolute, relative, sep } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { record } from "./models";
+import { LargeCompaction } from "./largeCompaction";
 import { captureUserMessage, handoffSettingsSchema, retainUserMessages, type HandoffSettings, type HandoffUserMessage } from "./contextHandoff";
 
 export interface JournalSnapshot {
@@ -9,6 +11,7 @@ export interface JournalSnapshot {
   /** 固定初始边界之前的完成压缩次数。 */ historicalCompaction: number;
   /** 固定初始观察字节边界。 */ cutoff: number;
   /** 最近压缩时的原轮次。 */ compactionTurnId?: string;
+  /** 最近压缩在官方日志中的时间，单位为 Unix 毫秒。 */ compactionAt?: number;
   /** 当前日志最后轮次。 */ turnId?: string;
   /** 最后轮次完成时的最后回复。 */ message?: string;
   /** 最后收到的用户消息，防止同轮 steer 混入摘要。 */ lastUserMessage?: string;
@@ -20,9 +23,24 @@ interface JournalCursor extends JournalSnapshot {
   /** 已读完整行数，包含空行，用于定位原始用户事件。 */ line: number;
   /** 已核实处于官方目录内的原始日志路径。 */ logPath: string;
   /** 尚未形成完整行的原始 UTF-8 字节。 */ pending: Buffer;
+  /** 超大行跨块校验期间的解析器，遇到换行后释放。 */ largeLine?: LargeCompaction;
   /** 打开文件的身份，避免同路径替换后混合日志。 */ identity: string;
   /** 会话元信息中的模型供应商。 */ modelProvider?: string;
   /** 已遇到无法核对的完整日志，禁止在后续检查跳过错误。 */ invalid?: boolean;
+}
+
+/** 验证官方内置单工作区的实际权限，保留受保护目录和受限网络。 */
+function isBuiltinWorkspace(value: Record<string, unknown>): boolean {
+  const cwd = value["cwd"], active = record(value["active_permission_profile"]);
+  if (typeof cwd !== "string" || !isAbsolute(cwd) || active?.["id"] !== ":workspace" || active["extends"] != null) {return false;}
+  const special = (kind: string, access: string) => ({ path: { type: "special", value: { kind } }, access });
+  const entries = [special("root", "read"), { path: { type: "path", path: cwd }, access: "write" },
+    special("slash_tmp", "write"), special("tmpdir", "write"),
+    ...[".git", ".agents", ".codex", ".aws"].map(name => ({
+      path: { type: "path", path: join(cwd, name) }, access: "read", missing_path_behavior: "skip",
+    }))];
+  return isDeepStrictEqual(value["permission_profile"], { type: "managed", file_system: { type: "restricted", entries }, network: "restricted" }) &&
+    (value["file_system_sandbox_policy"] === undefined || isDeepStrictEqual(value["file_system_sandbox_policy"], { kind: "restricted", entries }));
 }
 
 /** 将 rollout 的真实有效设置映射到已安装 app-server 协议；输入轮次和供应商；未知策略返回 undefined，不抛约定异常。 */
@@ -30,14 +48,18 @@ function settingsFromContext(value: Record<string, unknown>, modelProvider?: str
   const collaboration = record(value["collaboration_mode"]);
   if (collaboration && collaboration["mode"] !== "default") {return undefined;}
   const profile = record(value["permission_profile"]);
-  if (profile && profile["type"] !== "disabled") {return undefined;}
+  const workspace = profile?.["type"] === "managed" && isBuiltinWorkspace(value);
+  if (profile && profile["type"] !== "disabled" && !workspace) {return undefined;}
   const sandbox = record(value["sandbox_policy"]);
+  if (workspace && (sandbox?.["type"] !== "workspace-write" || sandbox["network_access"] !== false ||
+    (sandbox["writable_roots"] !== undefined && !isDeepStrictEqual(sandbox["writable_roots"], [])) ||
+    sandbox["exclude_tmpdir_env_var"] === true || sandbox["exclude_slash_tmp"] === true)) {return undefined;}
   let policy: unknown;
   switch (sandbox?.["type"]) {
     case "danger-full-access": policy = { type: "dangerFullAccess" }; break;
     case "read-only": policy = { type: "readOnly", ...(typeof sandbox["network_access"] === "boolean" ? { networkAccess: sandbox["network_access"] } : {}) }; break;
     case "workspace-write": policy = {
-      type: "workspaceWrite", writableRoots: sandbox["writable_roots"], networkAccess: sandbox["network_access"],
+      type: "workspaceWrite", writableRoots: workspace ? [] : sandbox["writable_roots"], networkAccess: sandbox["network_access"],
       ...(typeof sandbox["exclude_tmpdir_env_var"] === "boolean" ? { excludeTmpdirEnvVar: sandbox["exclude_tmpdir_env_var"] } : {}),
       ...(typeof sandbox["exclude_slash_tmp"] === "boolean" ? { excludeSlashTmp: sandbox["exclude_slash_tmp"] } : {}),
     }; break;
@@ -45,6 +67,7 @@ function settingsFromContext(value: Record<string, unknown>, modelProvider?: str
   }
   const parsed = handoffSettingsSchema.safeParse({
     cwd: value["cwd"], model: value["model"], effort: value["effort"],
+    ...(workspace ? { permissions: ":workspace" } : {}),
     approvalPolicy: value["approval_policy"], sandboxPolicy: policy,
     ...(modelProvider ? { modelProvider } : {}),
     ...(value["approvals_reviewer"] !== undefined ? { approvalsReviewer: value["approvals_reviewer"] } : {}),
@@ -88,21 +111,27 @@ export class ContextJournal {
         let start = 0;
         try {
           for (let end = combined.indexOf(10); end >= 0; end = combined.indexOf(10, start)) {
-            if (end - start > 16 * 1024 * 1024) {throw new Error("原会话日志单行过大，未自动交接。");}
-            const text = combined.subarray(start, end).toString("utf8").trim();
+            const bytes = combined.subarray(start, end);
+            if (bytes.length > 16 * 1024 * 1024) {cursor.largeLine ??= new LargeCompaction();}
+            const text = cursor.largeLine ? await cursor.largeLine.write(bytes, true) : bytes.toString("utf8").trim();
+            delete cursor.largeLine;
             const lineEnd = cursor.offset - combined.length + end + 1;
             cursor.line++;
             if (text) {this.consume(cursor, text, lineEnd <= cursor.cutoff);}
             start = end + 1;
           }
-          cursor.pending = Buffer.from(combined.subarray(start));
-          if (cursor.pending.length > 16 * 1024 * 1024) {throw new Error("原会话日志单行过大，未自动交接。");}
+          const tail = combined.subarray(start);
+          if (tail.length > 16 * 1024 * 1024) {cursor.largeLine ??= new LargeCompaction();}
+          if (cursor.largeLine) {
+            await cursor.largeLine.write(tail, false);
+            cursor.pending = Buffer.alloc(0);
+          } else {cursor.pending = Buffer.from(tail);}
         } catch (error) {
-          cursor.invalid = true; throw error;
+          cursor.invalid = true; cursor.pending = Buffer.alloc(0); delete cursor.largeLine; throw error;
         }
       }
-      cursor.caughtUp = cursor.offset === (await handle.stat()).size && cursor.pending.length === 0;
-      return { caughtUp: cursor.caughtUp, compaction: cursor.compaction, historicalCompaction: cursor.historicalCompaction, cutoff: cursor.cutoff, compactionTurnId: cursor.compactionTurnId, turnId: cursor.turnId, message: cursor.message, settings: cursor.settings, lastUserMessage: cursor.lastUserMessage, recentUserMessages: retainUserMessages(cursor.recentUserMessages) };
+      cursor.caughtUp = cursor.offset === (await handle.stat()).size && cursor.pending.length === 0 && !cursor.largeLine;
+      return { caughtUp: cursor.caughtUp, compaction: cursor.compaction, historicalCompaction: cursor.historicalCompaction, cutoff: cursor.cutoff, compactionTurnId: cursor.compactionTurnId, compactionAt: cursor.compactionAt, turnId: cursor.turnId, message: cursor.message, settings: cursor.settings, lastUserMessage: cursor.lastUserMessage, recentUserMessages: retainUserMessages(cursor.recentUserMessages) };
     } finally {await handle.close();}
   }
 
@@ -123,14 +152,22 @@ export class ContextJournal {
       cursor.settings = settingsFromContext(payload, cursor.modelProvider);
     } else if (root?.["type"] === "compacted") {
       cursor.compaction++; cursor.compactionTurnId = cursor.turnId;
+      const timestamp = root["timestamp"];
+      const at = typeof timestamp === "string" ? Date.parse(timestamp) : NaN;
+      cursor.compactionAt = Number.isFinite(at) ? at : undefined;
       if (historical) {cursor.historicalCompaction++;}
     } else if (root?.["type"] === "event_msg") {
       const type = payload["type"], id = payload["turn_id"];
+      const legacyMessage = type === "user_message" && typeof payload["message"] === "string" ? payload["message"] : undefined;
+      const item = type === "item_completed" ? record(payload["item"]) : undefined;
       if (type === "task_started" && typeof id === "string") {
         cursor.turnId = id; cursor.message = undefined;
-      } else if (type === "user_message" && typeof payload["message"] === "string") {
-        cursor.lastUserMessage = payload["message"];
-        const message = captureUserMessage(payload["message"], cursor.logPath, cursor.line);
+      } else if (legacyMessage !== undefined || item?.["type"] === "UserMessage") {
+        const content = Array.isArray(item?.["content"]) ? item["content"].map(record) : [];
+        const userMessage = legacyMessage ?? content.flatMap(part => part?.["type"] === "text" && typeof part["text"] === "string" ? [part["text"]] : []).join("\n");
+        // Non-text steering must invalidate an earlier summary marker even when its text is unchanged.
+        cursor.lastUserMessage = content.some(part => part?.["type"] !== "text" || typeof part["text"] !== "string") ? undefined : userMessage;
+        const message = captureUserMessage(userMessage, cursor.logPath, cursor.line);
         if (message) {cursor.recentUserMessages = retainUserMessages([...cursor.recentUserMessages, message]);}
       } else if (type === "task_complete" && id === cursor.turnId && typeof payload["last_agent_message"] === "string") {
         cursor.message = payload["last_agent_message"];

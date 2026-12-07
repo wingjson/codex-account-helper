@@ -6,17 +6,21 @@ const ports = vi.hoisted(() => ({
   bar: { text: "", tooltip: "", name: "", command: "", show: vi.fn() },
   create: vi.fn(),
   commands: new Map<string, () => unknown>(),
+  pick: vi.fn(), recent: vi.fn(), openHistory: vi.fn(), setContext: vi.fn(),
 }));
 vi.mock("vscode", () => ({
   StatusBarAlignment: { Right: 2, Left: 1 },
-  window: { createStatusBarItem: ports.create },
+  window: { createStatusBarItem: ports.create, createOutputChannel: () => ({info: vi.fn(), warn: vi.fn(), dispose() {}}),
+    showQuickPick: ports.pick, tabGroups: { activeTabGroup: { viewColumn: 2 } } },
   commands: {
+    executeCommand: ports.setContext,
     registerCommand: (key: string, fn: () => unknown) => {
       ports.commands.set(key, fn);
       return { dispose() {} };
     },
   },
 }));
+vi.mock("../src/sessions", () => ({ recentSessions: ports.recent, openHistoryEditor: ports.openHistory }));
 vi.mock("../src/runtime", () => ({
   Runtime: class {
     message = "准备就绪";
@@ -69,7 +73,15 @@ it("状态栏在右侧显示当前额度，点击命令指向管理面板，刷�
   expect(ports.bar.text).toBe("$(pulse) 套餐待识别 · 5h 67% · 周 73%");
   expect(ports.bar.command).toBe("codexAccountHelper.open");
   expect(ports.commands.has(ports.bar.command)).toBe(true);
-  expect(watchUpdates).toHaveBeenCalledWith("C:/fixture-extension", expect.any(Function));
+  expect(watchUpdates).toHaveBeenCalledWith("C:/fixture-extension", expect.any(Function), expect.any(Function));
+  await watchUpdates.mock.calls[0]![2](false);
+  expect(ports.setContext).toHaveBeenCalledWith("setContext", "codexAccountHelper.nativeHistory", false);
+  ports.recent.mockResolvedValue([{ id: "picked", title: "历史任务" }]);
+  ports.pick.mockResolvedValueOnce(undefined).mockResolvedValueOnce({ id: "picked" });
+  await ports.commands.get("codexAccountHelper.history")?.();
+  expect(ports.openHistory).not.toHaveBeenCalled();
+  await ports.commands.get("codexAccountHelper.history")?.();
+  expect(ports.openHistory).toHaveBeenCalledWith("picked", 2);
   await ports.commands.get("codexAccountHelper.installBridge")?.();
   expect(updates.check).toHaveBeenCalledOnce();
   ports.hourly = 23;

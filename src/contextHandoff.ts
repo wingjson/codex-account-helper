@@ -1,3 +1,4 @@
+import { summaryPrompt } from "../media/official-bridge.cjs";
 import { z } from "zod";
 import { resolve } from "node:path";
 import { record, type SessionState } from "./models";
@@ -24,6 +25,7 @@ export const handoffSettingsSchema = z.object({
   /** 原审批策略，含细粒度策略。 */ approvalPolicy: approvalSchema,
   /** 原审批评审者；缺失时保留官方默认。 */ approvalsReviewer: z.enum(["user", "auto_review"]).optional(),
   /** 原有效沙箱，转换为当前 app-server 的字段命名。 */ sandboxPolicy: handoffSandboxSchema,
+  /** 官方内置工作区配置，已按原目录核对有效权限。 */ permissions: z.literal(":workspace").optional(),
   /** 原禁用插件，避免新会话重新启用。 */ disabledPluginIds: z.array(z.string()),
   /** 原思考摘要显示偏好。 */ summary: z.string().nullable().optional(),
   /** 原服务速度档位；存在时原样继承。 */ serviceTier: z.string().optional(),
@@ -47,7 +49,8 @@ export const handoffRecordSchema = z.object({
   /** 原会话标识。 */ id: sessionIdSchema,
   /** 首次观察时已有的压缩次数，用于忽略旧事件。 */ baseline: z.number().int().nonnegative(),
   /** 首次观察时的固定日志字节末尾，重载和大日志回填保持不变。 */ cutoff: z.number().int().nonnegative(),
-  /** 每个外部提交前先落盘；unknown 阻止重试。 */ phase: z.enum(["initializing", "watching", "pending", "summary-submitting", "summarizing", "ready", "creating", "created", "sending", "done", "cancelled", "failed", "unknown"]),
+  /** 每个外部提交前先落盘；sent 只重试打开页面，unknown 阻止重发。 */ phase: z.enum(["initializing", "watching", "pending", "summary-submitting", "summarizing", "ready", "creating", "created", "sending", "sent", "done", "cancelled", "failed", "unknown"]),
+  /** 取消时已读到的压缩次数；旧版记录缺失时使用其文件修改时间。 */ cancelledThrough: z.number().int().nonnegative().optional(),
   /** 摘要提交前等待完成的工作轮次；新用户轮次到来时更新。 */ sourceTurnId: z.string().optional(),
   /** 官方确认接受的摘要轮次。 */ summaryTurnId: z.string().optional(),
   /** 原会话日志，用于按需核实详情。 */ logPath: z.string().optional(),
@@ -55,6 +58,7 @@ export const handoffRecordSchema = z.object({
   /** 已验证的有限摘要。 */ summary: handoffSummarySchema.optional(),
   /** 摘要提交前冻结的近期用户引文，最多六条，保持来源和先后顺序。 */ recentUserMessages: z.array(handoffUserMessageSchema).max(6).optional(),
   /** 已确认创建的新会话，永不使用最近会话猜测。 */ targetId: sessionIdSchema.optional(),
+  /** 摘要前捕获的标题，创建时加上日期和序号，页面重试沿用已保存的标题。 */ targetTitle: z.string().trim().min(1).max(160).optional(),
   /** 已确认开始的新会话轮次。 */ targetTurnId: z.string().optional(),
 });
 export type HandoffRecord = z.infer<typeof handoffRecordSchema>;
@@ -63,11 +67,13 @@ export interface HandoffSnapshot {
   /** 已核对的原会话标识。 */ id: string;
   /** 官方目录内的真实日志路径。 */ logPath: string;
   /** 数据库中的当前工作目录。 */ cwd: string;
+  /** 原会话在官方历史列表中的标题；旧记录缺失时使用原 ID。 */ title?: string;
   /** 日志已读到当前完整行末尾；落后时不得提交。 */ caughtUp: boolean;
   /** 已完成压缩次数。 */ compaction: number;
   /** 首次观察前已有的压缩次数，不包含回填过程中追加的事件。 */ historicalCompaction: number;
   /** 初次观察时固定的日志末尾。 */ cutoff: number;
   /** 最近压缩所属轮次。 */ compactionTurnId?: string;
+  /** 最近压缩在官方日志中的时间，单位为 Unix 毫秒。 */ compactionAt?: number;
   /** 当前最后轮次。 */ turnId?: string;
   /** 官方 IPC 确认的运行状态，undefined 表示未知。 */ running?: boolean;
   /** 原会话业务状态。 */ outcome: SessionState["outcome"];
@@ -81,17 +87,19 @@ export interface HandoffSnapshot {
 export interface HandoffPorts {
   /** 无输入；是否仍允许提交；不抛约定异常。 */ allowed(): boolean;
   /** 输入原 ID；返回持久化记录或 undefined；损坏记录抛错。 */ load(id: string): Promise<HandoffRecord | undefined>;
+  /** 输入旧版取消记录的 ID；返回文件修改时间（Unix 毫秒）；文件错误传播。 */ legacyCancelledAt(id: string): Promise<number>;
   /** 输入记录；原子保存完成返回 void；文件错误传播。 */ save(row: HandoffRecord): Promise<void>;
   /** 输入原 ID 和已持久化的初始字节边界；返回新鲜状态；身份或读取错误传播。 */ snapshot(id: string, cutoff?: number): Promise<HandoffSnapshot>;
-  /** 输入原 ID、提示、设置及预期工作轮次；返回官方接受的摘要轮次；状态变化或未知结果抛错。 */ startSummary(id: string, prompt: string, settings: HandoffSettings, expectedTurnId: string): Promise<string>;
+  /** 输入原 ID、提示、设置及预期工作轮次；返回官方接受的摘要轮次；明确未提交返回 undefined，未知结果抛错。 */ startSummary(id: string, prompt: string, settings: HandoffSettings, expectedTurnId: string): Promise<string | undefined>;
+  /** 输入待创建的记录和当日基础标题；分配序号并持久化创建阶段，返回保存的记录；存储错误传播。 */ prepareCreation(row: HandoffRecord, title: string): Promise<HandoffRecord>;
   /** 输入原设置；返回全新官方会话 ID；未知结果抛错。 */ create(settings: HandoffSettings): Promise<string>;
-  /** 输入原/新 ID；按原页面位置打开新会话；失败抛错。 */ open(source: string, target: string): Promise<void>;
+  /** 输入原/新 ID；在原位置激活新会话并关闭旧标签；失败保留记录并抛错。 */ open(source: string, target: string): Promise<void>;
   /** 输入新 ID、摘要和设置；返回官方接受轮次；未知结果抛错。 */ startContinuation(id: string, prompt: string, settings: HandoffSettings): Promise<string>;
   /** 输入简短中文状态；无返回；不输出对话正文。 */ notice(message: string): void;
 }
 
 /** 摘要回合不继续实现，也不生成凭据或整段历史。 */
-export const summaryPrompt = "当前对话首次压缩后需要交接到全新对话。此轮仅生成交接摘要，不调用工具、不修改文件、不提交推送、不派发或重复执行任务。按以下项目整理当前有效状态：1.用户目标、授权范围和最新纠正；2.禁止事项、已否决或已撤回方案及其原因；3.准确工作区/分支和已改文件；4.已有工具证据支持的验证结果，与未验证内容、前助手判断分开；5.未完成步骤、阻塞及下一步。用户后来的纠正覆盖早先方案，不能把助手自行提出的设计或声称完成当作用户确认或已验证事实。此轮不能重新验证代码，只如实转述已有证据并标出不确定内容。保留已有协作 taskId/runId/stepKey/cursor，标明在跑任务，禁止重新派发。不要包含密钥、令牌、认证文件内容或完整历史。若原任务已完成 status=complete；仍有已授权且无阻塞的工作 status=continue；等待权限/输入或已停止则用 blocked/paused。输出严格 JSON：{\"status\":\"continue|complete|blocked|paused\",\"summary\":\"不超过12000字符的完整交接摘要\"}。";
+export { summaryPrompt } from "../media/official-bridge.cjs";
 
 /** 脱敏交接文本中的常见凭据；输入任意文本；返回保留其它内容的文本；不抛约定异常。 */
 export function redactHandoffText(text: string): string {
@@ -133,6 +141,35 @@ export function goalAllowsHandoff(status: string | undefined): boolean {
   return status === undefined || status === "complete" || status === "completed";
 }
 
+const handoffTitlePrefix = /^(\d{4}-\d{2}-\d{2}) 续接(?: ([1-9]\d*))? ·(?: |$)/;
+
+/** 生成日期与原主题关联的标题；输入原标题和本地日期；返回最多 160 字符标题；不抛约定异常。 */
+export function handoffTitle(title: string, date = new Date()): string {
+  const original = redactHandoffText(title).replace(handoffTitlePrefix, "").replace(/\s+/g, " ").trim();
+  const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  return `${day} 续接 · ${original}`.slice(0, 160);
+}
+
+/** 输入基础标题和已有交接记录；返回当日下一个有界标题；基础标题无效时抛 Error。 */
+export async function nextHandoffTitle(title: string, history: AsyncIterable<HandoffRecord> | Iterable<HandoffRecord>): Promise<string> {
+  const prefix = handoffTitlePrefix.exec(title);
+  if (!prefix) {throw new Error("续接标题缺少日期。");}
+  let lastNumber = 0;
+  let legacyCount = 0;
+  for await (const row of history) {
+    const previous = row.targetTitle && handoffTitlePrefix.exec(row.targetTitle);
+    if (!previous || previous[1] !== prefix[1]) {continue;}
+    if (!previous[2]) {
+      if (row.targetId) {legacyCount++;}
+      continue;
+    }
+    const number = Number(previous[2]);
+    if (Number.isSafeInteger(number) && number < Number.MAX_SAFE_INTEGER) {lastNumber = Math.max(lastNumber, number);}
+  }
+  const number = Math.max(lastNumber, legacyCount) + 1;
+  return `${prefix[1]} 续接 ${number} · ${title.slice(prefix[0].length)}`.slice(0, 160).trimEnd();
+}
+
 /** 构建新会话首条信息；输入记录和已验证摘要；返回有界提示；记录不完整抛 Error。 */
 export function continuationPrompt(row: HandoffRecord): string {
   if (!row.summary || !row.settings || !row.logPath) {throw new Error("交接摘要或原会话身份不完整。");}
@@ -150,20 +187,27 @@ export class ContextHandoff {
     if (!this.ports.allowed()) {return;}
     let row = await this.ports.load(id);
     const retryDirectoryCheck = row?.phase === "failed" && !row.settings && !row.summary && !row.summaryTurnId && !row.targetId && !row.targetTurnId;
-    if (row && ["done", "cancelled", "failed", "unknown"].includes(row.phase) && !retryDirectoryCheck) {return;}
+    if (row?.phase === "cancelled" && (row.targetId || row.targetTurnId)) {return;}
+    if (row && ["done", "failed", "unknown"].includes(row.phase) && !retryDirectoryCheck) {return;}
     if (row && ["summary-submitting", "creating", "sending"].includes(row.phase)) {
       row.phase = "unknown"; await this.ports.save(row);
       this.ports.notice("自动交接上次提交的结果不确定，已停止重试；请核对原对话和已创建的新对话。"); return;
+    }
+    if (row?.phase === "sent") {
+      if (!row.targetId || !row.targetTurnId) {throw new Error("已发送交接记录缺少官方目标或轮次。");}
+      await this.ports.open(id, row.targetId);
+      row.phase = "done"; await this.ports.save(row);
+      this.ports.notice("已切换到续接对话，旧标签已关闭，历史记录仍可查看。"); return;
     }
     const current = await this.ports.snapshot(id, row?.cutoff);
     if (current.id !== id) {return;}
     const stopped = ["stopped", "paused", "archived"].includes(current.outcome) || ["paused", "blocked", "budget_limited", "usage_limited", "usageLimited"].includes(current.goalStatus ?? "");
     if (retryDirectoryCheck && row) {
-      if (current.caughtUp && stopped) {row.phase = "cancelled"; await this.ports.save(row); return;}
-      // 仅重试从未提交、且能证明只是原生目录写法不同的校验失败；旧窗口重载前可能再次留下此状态。
+      if (current.caughtUp && stopped) {await this.cancel(row, current.compaction); return;}
+      // 兼容旧版尚未发送的校验失败：只恢复已能精确匹配的工作区权限或原生目录别名。
       if (!current.caughtUp || !current.turnId || !current.settings || current.compaction <= row.baseline ||
         !["active", "completed"].includes(current.outcome) || !goalAllowsHandoff(current.goalStatus) ||
-        current.settings.cwd === current.cwd || resolve(normalizeNativePath(current.settings.cwd)) !== resolve(normalizeNativePath(current.cwd))) {return;}
+        (!current.settings.permissions && current.settings.cwd === current.cwd) || resolve(normalizeNativePath(current.settings.cwd)) !== resolve(normalizeNativePath(current.cwd))) {return;}
       row.phase = "pending"; row.sourceTurnId = current.turnId; await this.ports.save(row);
     }
     if (!row) {
@@ -171,31 +215,54 @@ export class ContextHandoff {
       await this.ports.save(row);
     }
     if (!current.caughtUp) {return;}
+    if (row.phase === "cancelled") {
+      if (!current.compactionTurnId || current.compaction <= row.baseline) {return;}
+      const newer = row.cancelledThrough === undefined
+        ? current.compactionAt !== undefined && current.compactionAt > await this.ports.legacyCancelledAt(id)
+        : current.compaction > row.cancelledThrough;
+      if (!newer) {return;}
+      // A cancelled attempt without a target can watch a later compaction with fresh settings and summary.
+      row = { version: 1, id, phase: "pending", baseline: row.baseline, cutoff: row.cutoff, sourceTurnId: current.compactionTurnId };
+      await this.ports.save(row);
+      this.ports.notice("检测到取消之后的新压缩，等待当前轮次结束后自动交接。");
+    }
     if (row.phase === "initializing") {
       row.baseline = current.historicalCompaction; row.phase = "watching";
       await this.ports.save(row);
     }
     if (row.phase === "watching") {
-      if (current.compaction <= row.baseline) {return;}
-      row.phase = "pending"; row.sourceTurnId = current.compactionTurnId;
+      const continuedCompactedWork = current.compaction > 0 && Boolean(current.turnId) &&
+        current.running === true && current.outcome === "active" && goalAllowsHandoff(current.goalStatus);
+      if (current.compaction <= row.baseline && !continuedCompactedWork) {return;}
+      row.phase = "pending"; row.sourceTurnId = continuedCompactedWork ? current.turnId : current.compactionTurnId;
       await this.ports.save(row);
-      this.ports.notice("检测到首次新压缩，等待原轮次结束后自动交接。");
+      this.ports.notice("检测到已压缩的工作会话，等待当前轮次结束后自动交接。");
     }
     if (stopped) {
-      row.phase = "cancelled"; await this.ports.save(row); return;
+      await this.cancel(row, current.compaction); return;
     }
     // 尚未提交摘要时保留换新意图，等用户最新轮次完成；摘要开始后仍严格核对原轮次。
     if (row.phase === "pending" && row.sourceTurnId && current.turnId && row.sourceTurnId !== current.turnId) {
       row.sourceTurnId = current.turnId; await this.ports.save(row);
     }
     const expected = row.phase === "pending" ? row.sourceTurnId : row.summaryTurnId;
+    // 官方确认摘要提交后，日志与页面可能仍停在此前的工作轮次；等待新轮次出现，不误判为新指示。
+    if (row.phase === "summarizing" && current.turnId === row.sourceTurnId) {return;}
+    if (row.phase === "summarizing" && expected && current.turnId && current.turnId !== expected &&
+      !row.targetId && ["active", "completed"].includes(current.outcome) && goalAllowsHandoff(current.goalStatus)) {
+      row.phase = "pending"; row.sourceTurnId = current.turnId;
+      delete row.summaryTurnId; delete row.summary;
+      await this.ports.save(row);
+      this.ports.notice("原对话有新进度，保留换新意图，等待最新轮次完成后交接。"); return;
+    }
+    if (!current.turnId) {return;}
     if (!expected || current.turnId !== expected) {
-      row.phase = "cancelled"; await this.ports.save(row);
+      await this.cancel(row, current.compaction);
       this.ports.notice("原对话已开始其它轮次，自动交接已取消，保留原任务。"); return;
     }
     if (current.running !== false || current.outcome !== "completed" || !goalAllowsHandoff(current.goalStatus)) {return;}
     if (row.phase !== "pending" && current.lastUserMessage !== summaryPrompt) {
-      row.phase = "cancelled"; await this.ports.save(row);
+      await this.cancel(row, current.compaction);
       this.ports.notice("原摘要轮次收到新的用户指示，未自动接续。"); return;
     }
     if (row.phase === "pending") {
@@ -204,14 +271,20 @@ export class ContextHandoff {
         this.ports.notice("无法完整核对原会话模型、权限和目录，未自动交接。"); return;
       }
       row.settings = handoffSettingsSchema.parse(current.settings); row.logPath = current.logPath;
+      row.targetTitle = handoffTitle(current.title ?? `原对话 ${row.id.slice(0, 8)}`);
       row.recentUserMessages = retainUserMessages(current.recentUserMessages ?? []);
       if (!this.ports.allowed()) {return;}
       row.phase = "summary-submitting"; await this.ports.save(row);
-      try {
-        row.summaryTurnId = await this.ports.startSummary(id, summaryPrompt, row.settings, expected);
-        row.phase = "summarizing"; await this.ports.save(row);
-        this.ports.notice("正在原会话生成交接摘要，旧对话会保留。");
-      } catch {await this.uncertain(row);}
+      let summaryTurnId: string | undefined;
+      try {summaryTurnId = await this.ports.startSummary(id, summaryPrompt, row.settings, expected);}
+      catch {await this.uncertain(row); return;}
+      if (!summaryTurnId) {
+        row.phase = "pending"; await this.ports.save(row);
+        this.ports.notice("摘要尚未发送，等待原会话就绪后重新核对。"); return;
+      }
+      row.summaryTurnId = summaryTurnId;
+      row.phase = "summarizing"; await this.ports.save(row);
+      this.ports.notice("正在原会话生成交接摘要，旧对话会保留。");
       return;
     }
     if (row.phase === "summarizing") {
@@ -227,25 +300,26 @@ export class ContextHandoff {
       row.summary = parsed.data; row.phase = "ready"; await this.ports.save(row);
     }
     if (!row.settings || !row.summary) {throw new Error("持久化交接记录缺少摘要或设置。");}
+    const settings = row.settings;
     if (row.phase === "ready") {
       if (!(await this.unchanged(row))) {return;}
-      row.phase = "creating"; await this.ports.save(row);
+      row = await this.ports.prepareCreation(row, handoffTitle(row.targetTitle ?? current.title ?? `原对话 ${row.id.slice(0, 8)}`));
       try {
-        row.targetId = sessionIdSchema.parse(await this.ports.create(row.settings));
+        row.targetId = sessionIdSchema.parse(await this.ports.create(settings));
         if (row.targetId === row.id) {throw new Error("官方未创建全新对话。");}
         row.phase = "created"; await this.ports.save(row);
       } catch {await this.uncertain(row); return;}
     }
     if (row.phase === "created" && row.targetId) {
       if (!(await this.unchanged(row))) {return;}
-      await this.ports.open(id, row.targetId);
-      if (!(await this.unchanged(row))) {return;}
       row.phase = "sending"; await this.ports.save(row);
       try {
-        row.targetTurnId = await this.ports.startContinuation(row.targetId, continuationPrompt(row), row.settings);
-        row.phase = "done"; await this.ports.save(row);
-        this.ports.notice("已把交接摘要发送到全新 Codex 对话；旧对话已保留。");
-      } catch {await this.uncertain(row);}
+        row.targetTurnId = await this.ports.startContinuation(row.targetId, continuationPrompt(row), settings);
+        row.phase = "sent"; await this.ports.save(row);
+      } catch {await this.uncertain(row); return;}
+      await this.ports.open(id, row.targetId);
+      row.phase = "done"; await this.ports.save(row);
+      this.ports.notice("已切换到续接对话，旧标签已关闭，历史记录仍可查看。");
     }
   }
 
@@ -253,11 +327,20 @@ export class ContextHandoff {
   private async unchanged(row: HandoffRecord): Promise<boolean> {
     if (!this.ports.allowed()) {return false;}
     const fresh = await this.ports.snapshot(row.id, row.cutoff);
-    if (fresh.id !== row.id || !fresh.caughtUp || fresh.running !== false || fresh.outcome !== "completed" || fresh.turnId !== row.summaryTurnId || fresh.lastUserMessage !== summaryPrompt || !goalAllowsHandoff(fresh.goalStatus)) {
-      row.phase = "cancelled"; await this.ports.save(row);
+    // 二次校验时连接可能刚断开，或日志尚未追上。确认不了原轮次时保留阶段与目标 ID。
+    if (!fresh.caughtUp || !fresh.turnId) {return false;}
+    if (fresh.id !== row.id || fresh.turnId !== row.summaryTurnId || fresh.lastUserMessage !== summaryPrompt ||
+      ["stopped", "paused", "archived"].includes(fresh.outcome) || !goalAllowsHandoff(fresh.goalStatus)) {
+      await this.cancel(row, fresh.compaction);
       this.ports.notice("原会话状态发生变化，已停止自动接续，避免重复执行。"); return false;
     }
-    return this.ports.allowed();
+    return fresh.running === false && fresh.outcome === "completed" && this.ports.allowed();
+  }
+
+  /** 取消本次交接；输入记录和已读压缩次数；保存后返回 void；存储错误传播。 */
+  private async cancel(row: HandoffRecord, compaction: number): Promise<void> {
+    row.phase = "cancelled"; row.cancelledThrough = compaction;
+    await this.ports.save(row);
   }
 
   /** 保存不确定结果，禁止后台重发；输入记录；无返回；存储错误传播。 */

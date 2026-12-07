@@ -61,6 +61,8 @@ export async function currentViews(allowIncomplete = false): Promise<SavedView[]
 export class WindowViews {
   /** 本实例本轮准备前的pending状态；undefined表示尚未准备，用于取消时不覆盖历史失败标记。 */
   private preparedFromPending: boolean | undefined;
+  /** 同一次重载只释放一次旧页面；加载失败后的重试保留已重新打开的标签。 */
+  private resetPerformed = false;
   /** 输入窗口独立存储和键；建立快照管理；无返回；不抛约定异常。 */
   constructor(
     private readonly store: Pick<Store, "views" | "saveViews">,
@@ -86,12 +88,12 @@ export class WindowViews {
     const saved = await this.store.views(this.key);
     return saved.pending && saved.items.length > 0;
   }
-  /** 保存本窗口页面；prepare 标记待重载，force 仅供显式强制重载并合并旧记录；返回 void；存储错误传播，普通模式页面错误传播。 */
-  async capture(prepare = false, force = false): Promise<void> {
+  /** 保存本窗口页面，返回这份快照的会话 ID，供切号逐一核实。force 仅用于显式强制重载。 */
+  async capture(prepare = false, force = false): Promise<string[]> {
     if (force && !prepare) {throw new Error("强制捕获仅允许用于手动重载准备。");}
     const previous = await this.store.views(this.key);
     if (previous.pending && !prepare) {
-      return;
+      return previous.items.map(item => item.id);
     }
     let items: SavedView[];
     if (force) {
@@ -117,13 +119,13 @@ export class WindowViews {
     ) {
       throw new Error("还有原对话未恢复，已保留完整记录，本次不再切号。");
     }
-    await this.store.saveViews(this.key, {
-      pending: prepare,
-      items: items.length || !prepare ? items : previous.items,
-    });
+    if (!items.length && prepare) {items = previous.items;}
+    await this.store.saveViews(this.key, {pending: prepare, items});
     if (prepare && this.preparedFromPending === undefined) {
       this.preparedFromPending = previous.pending;
     }
+    if (prepare) {this.resetPerformed = false;}
+    return items.map(item => item.id);
   }
   /** 撤销本实例取消的重载准备；无输入；只还原本轮新增的pending标记，保留页面和执行恢复记录；存储错误传播。 */
   async cancelReload(): Promise<void> {
@@ -168,8 +170,9 @@ export class WindowViews {
       saved = { pending: true, items };
       await this.store.saveViews(this.key, saved);
     }
-    if (resetPending && saved.items.some((item) => item.surface === "editor")) {
+    if (resetPending && !this.resetPerformed && saved.items.some((item) => item.surface === "editor")) {
       await resetEditors();
+      this.resetPerformed = true;
     }
     let opened = 0;
     const failures: string[] = [];

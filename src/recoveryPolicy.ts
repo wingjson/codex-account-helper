@@ -5,31 +5,30 @@ export function recoveryDecision(
   saved: RecoveryRecord,
   state: SessionState,
 ): "continue" | "discard" | "wait" {
-  if (
-    state.running === true ||
-    ["completed", "archived"].includes(state.outcome)
-  ) {
-    return "discard";
-  }
-  if (saved.phase === "confirmed") {
+  if (saved.phase === "confirmed" || ["completed", "archived"].includes(state.outcome)) {
     return "discard";
   }
   if (saved.turnId && state.turnId && saved.turnId !== state.turnId) {
     return "discard";
   }
-  if (
-    saved.phase === "sending" ||
-    state.running === undefined ||
-    state.outcome === "unknown"
-  ) {
+  // 原轮次仍在运行，不能证明上一次发送已被接受或拒绝。
+  if (saved.phase === "sending") {
     return "wait";
   }
-  if (["stopped", "paused"].includes(state.outcome)) {
-    return saved.pausedByHelper && saved.turnId && saved.turnId === state.turnId
-      ? "continue"
-      : "discard";
+  if (state.running === true) {
+    return "discard";
   }
-  return state.outcome === "interrupted" ? "continue" : "wait";
+  if (state.running === undefined || state.outcome === "unknown") {
+    return "wait";
+  }
+  const paused = state.outcome === "stopped" || state.outcome === "paused";
+  if (paused && !saved.pausedByHelper) {
+    return "discard";
+  }
+  if (!paused && state.outcome !== "interrupted") {
+    return "wait";
+  }
+  return saved.turnId && saved.turnId === state.turnId ? "continue" : "wait";
 }
 /** 在网络请求前标记发送中；输入原记录；返回新记录；不抛异常。 */
 export function markSending(saved: RecoveryRecord): RecoveryRecord {

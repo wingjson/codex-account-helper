@@ -1,6 +1,78 @@
 import { it, expect, vi } from "vitest";
 import { createRequire } from "node:module";
 const bridge = createRequire(import.meta.url)("../media/official-bridge.cjs");
+
+it.each(["editor", "sidebar"])("activates the new %s conversation and closes only the exact old editor", async surface => {
+  const source = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb";
+  const target = "cccccccc-1111-2222-3333-dddddddddddd";
+  const other = "eeeeeeee-1111-2222-3333-ffffffffffff";
+  let handler!: (request: object) => Promise<unknown>;
+  const oldPanel = { viewColumn: 2, active: false, dispose: vi.fn() };
+  const otherPanel = { viewColumn: 1, active: false, dispose: vi.fn() };
+  const newPanel = { viewColumn: 2, active: surface === "editor", dispose: vi.fn() };
+  const side = {};
+  const route = new Map<object, string>([[oldPanel, `/local/${source}`], [newPanel, `/local/${target}`], [otherPanel, `/local/${other}`], [side, `/local/${target}`]]);
+  const provider = {
+    sidebarViews: surface === "sidebar" ? [{ webview: side, visible: true }] : [],
+    editorPanels: new Map<object, object>([[oldPanel, {}], [otherPanel, {}], ...(surface === "editor" ? [[newPanel, {}] as [object, object]] : [])]),
+    focusedView: { kind: surface === "sidebar" ? "sidebar" : "panel" },
+    handleMessage: (_view: object, _message: object) => {},
+    getWebviewForPanel: (panel: object) => panel,
+    postMessageToWebview: (view: object, message: { requestId: string }) => provider.handleMessage(view, { type: "codex-helper-view-route", requestId: message.requestId, path: route.get(view), composerReady: true }),
+  };
+  oldPanel.dispose.mockImplementation(() => {provider.editorPanels.delete(oldPanel);});
+  bridge.install(provider, { commands: { registerCommand: (_name: string, action: typeof handler) => {handler = action; return {dispose() {}};} } }, { subscriptions: [] });
+  expect(await handler({ action: "complete-context-handoff", source, target })).toEqual({ activeTarget: true, sourceClosed: true });
+  expect(oldPanel.dispose).toHaveBeenCalledTimes(1);
+  expect(otherPanel.dispose).not.toHaveBeenCalled(); expect(newPanel.dispose).not.toHaveBeenCalled();
+  expect(await handler({ action: "complete-context-handoff", source, target })).toEqual({ activeTarget: true, sourceClosed: true });
+  expect(oldPanel.dispose).toHaveBeenCalledTimes(1);
+});
+
+it("switches only sidebars still displaying the exact source without moving focus from the target editor", async () => {
+  const source = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb", target = "cccccccc-1111-2222-3333-dddddddddddd";
+  const sourceRoute = "/local/" + source, targetRoute = "/local/" + target;
+  const side = {}, otherSide = {}, editor = { viewColumn: 2, active: true };
+  const routes = new Map<object, string>([[side, sourceRoute], [otherSide, "/local/eeeeeeee-1111-2222-3333-ffffffffffff"], [editor, targetRoute]]);
+  let handle!: (request: object) => Promise<unknown>;
+  let acceptNavigation = false;
+  const navigated: object[] = [];
+  const provider = {
+    sidebarViews: [{ webview: side }, { webview: otherSide }], editorPanels: new Map([[editor, {}]]),
+    getWebviewForPanel: (panel: object) => panel, handleMessage: (_view: object, _message: object) => {},
+    postMessageToWebview: (view: object, msg: { type: string; path?: string; requestId?: string }) => {
+      if (msg.type === "navigate-to-route") {
+        navigated.push(view);
+        if (acceptNavigation) routes.set(view, msg.path!);
+      } else {
+        provider.handleMessage(view, { type: "codex-helper-view-route", requestId: msg.requestId, path: routes.get(view), composerReady: true });
+      }
+    },
+  };
+  bridge.install(provider, { commands: { registerCommand: (_: string, fn: typeof handle) => { handle = fn; return {dispose() {}}; } } }, { subscriptions: [] });
+  const request = {action: "complete-context-handoff", source, target};
+  await expect(handle(request)).rejects.toThrow(/尚未完成/);
+  acceptNavigation = true;
+  expect(await handle(request)).toEqual({ activeTarget: true, sourceClosed: true });
+  expect(await handle(request)).toEqual({ activeTarget: true, sourceClosed: true });
+  expect(navigated).toEqual([side, side]);
+  expect(routes.get(otherSide)).toBe("/local/eeeeeeee-1111-2222-3333-ffffffffffff");
+});
+
+it.each(["inactive", "not-ready"])("keeps the old editor when the new page is %s", async reason => {
+  const source = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb", target = "cccccccc-1111-2222-3333-dddddddddddd";
+  let handler!: (request: object) => Promise<unknown>;
+  const oldPanel = { active: false, viewColumn: 1, dispose: vi.fn() };
+  const newPanel = { active: reason !== "inactive", viewColumn: 1, dispose: vi.fn() };
+  const provider = { sidebarViews: [], editorPanels: new Map([[oldPanel, {}], [newPanel, {}]]),
+    handleMessage: (_view: object, _message: object) => {}, getWebviewForPanel: (panel: object) => panel,
+    postMessageToWebview: (view: object, message: { requestId: string }) => provider.handleMessage(view, { type: "codex-helper-view-route", requestId: message.requestId,
+      path: `/local/${view === oldPanel ? source : target}`, composerReady: reason !== "not-ready" }),
+  };
+  bridge.install(provider, { commands: { registerCommand: (_name: string, action: typeof handler) => {handler = action; return {dispose() {}};} } }, { subscriptions: [] });
+  await expect(handler({ action: "complete-context-handoff", source, target })).rejects.toThrow("保留旧对话标签");
+  expect(oldPanel.dispose).not.toHaveBeenCalled();
+});
 it("两个尚未加载的原任务用官方初始会话标识保存身份，不冒充输入框就绪", async () => {
   vi.useFakeTimers();
   const first = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb";
@@ -372,4 +444,13 @@ it("侧边栏启动路由已存在但界面未挂载时不提前导航，等引�
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("does not register an adaptive bridge when the provider lacks required methods", () => {
+  const registerCommand = vi.fn();
+  const provider = { sidebarViews: new Set(), editorPanels: new Map(), handleMessage: vi.fn() };
+  const original = provider.handleMessage;
+  bridge.install(provider, { commands: { registerCommand } }, { subscriptions: [] }, true);
+  expect(registerCommand).not.toHaveBeenCalled();
+  expect(provider.handleMessage).toBe(original);
 });

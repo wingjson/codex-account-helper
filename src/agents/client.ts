@@ -118,7 +118,7 @@ export class AgentClient {
   async createTask(input: TaskInput): Promise<TaskRecord> { return taskSchema.parse(await this.request("create_task", input)); }
   /** 输入明确角色调用；返回幂等 runId；错误传播。 */
   async runRole(input: RunInput): Promise<ReturnType<typeof runSchema.parse>> { return runSchema.parse(await this.request("run_role", input)); }
-  /** 输入原任务/最新规划审查 ID、最终方案及意见处理依据；返回主 Codex 已定稿的任务；状态、冲突及存储错误传播，不启动 worker。 */
+  /** 输入原任务/最新规划审查 ID、最终方案及意见处理依据；返回总负责人 已定稿的任务；状态、冲突及存储错误传播，不启动 worker。 */
   async finalizePlan(input: FinalizePlanInput): Promise<TaskRecord> { return taskSchema.parse(await this.request("finalize_plan", input)); }
   /** 输入任务/运行/游标/等待；返回有界增量；错误传播。 */
   async getRun(taskId: string, runId: string, cursor = 0, waitMs = 0): Promise<RunPage> { return runPageSchema.parse(await this.request("get_run", { taskId, runId, cursor, waitMs })); }
