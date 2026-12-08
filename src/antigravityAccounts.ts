@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { claims } from "./accounts";
 import { atomicJson, readJson, withLock } from "./coordination";
 import { record } from "./models";
 import { AntigravityNative, type AntigravityPort, type AntigravityQuota, type AntigravityStatus } from "./antigravityNative";
@@ -31,7 +32,10 @@ export interface AntigravityView extends AccountState {
 export function antigravityIdentity(raw: string): Pick<AntigravityAccount, "id" | "email" | "method"> {
   try {
     const value = record(JSON.parse(raw) as unknown), token = record(value?.["token"]);
-    const email = value?.["id_token_email"], method = value?.["auth_method"];
+    const idToken = value?.["id_token"];
+    // Windows 登录记录有时仅在 ID token 中带邮箱。保存前仍需与官方本机服务核对。
+    const email = value?.["id_token_email"] ?? (typeof idToken === "string" ? claims(idToken)["email"] : undefined);
+    const method = value?.["auth_method"];
     if (typeof email !== "string" || email.length > 320 || !/^[^\s@]+@[^\s@]+$/.test(email) ||
       method !== "consumer" || token?.["token_type"] !== "Bearer" ||
       typeof token?.["access_token"] !== "string" || !token["access_token"] ||

@@ -83,6 +83,28 @@ it("refuses a mismatch between the native service and keyring before saving", as
   expect(secrets.size).toBe(0);
 });
 
+it("saves and restores a Cockpit profile after matching the native sign-in", async () => {
+  const {manager, native, secrets, set} = setup();
+  const email = "two@example.invalid";
+  const payload = Buffer.from(JSON.stringify({email})).toString("base64url");
+  const profile = b.replace(`"id_token_email":"${email}"`, `"id_token":"header.${payload}.signature"`);
+  await manager.refresh();
+  set(profile);
+  native.status.mockResolvedValueOnce({email: "one@example.invalid"});
+  await expect(manager.refresh()).rejects.toThrow("账号不一致");
+  expect(secrets.size).toBe(1);
+
+  native.status.mockResolvedValueOnce({email});
+  await manager.refresh();
+  const id = antigravityIdentity(b).id;
+  expect((await manager.view()).currentId).toBe(id);
+  expect(secrets.get("antigravity.account." + id)).toBe(profile);
+
+  set(a);
+  await manager.switchAccount(id);
+  expect(native.exchange).toHaveBeenCalledWith(a, profile);
+});
+
 it("adding an account saves the current login before using official sign-out and sign-in", async () => {
   const { manager, native, secrets, get } = setup();
   native.signOut.mockImplementation(async () => {
