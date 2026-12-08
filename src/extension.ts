@@ -72,6 +72,7 @@ export async function activate(
       await runtime?.importFiles(picked.map((item) => item.fsPath));
     }
   });
+  command("export", async () => runtime?.exportAccounts());
   command("refresh", async () => runtime?.refreshAll());
   command("refreshLogin", async () => runtime?.refreshLogin());
   command("switch", async () => {

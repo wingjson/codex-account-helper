@@ -1,4 +1,4 @@
-/** 官方认证文件；仅进安全存储和官方 auth.json，不传到面板。 */
+/** 官方认证文件；用于安全存储、官方登录及用户选择的本机导出，不传到面板。 */
 export interface AuthFile {
   /** 官方 ChatGPT 登录模式。 */ auth_mode: "chatgpt";
   /** ChatGPT 账号不使用 API key。 */ OPENAI_API_KEY: null;

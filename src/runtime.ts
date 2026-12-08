@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { readFile, rm } from "node:fs/promises";
+import { readFile, rm, mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { parseAuth, exhausted, chooseNext, claims } from "./accounts";
@@ -54,6 +54,8 @@ export class Runtime implements vscode.Disposable {
   private seenGeneration: string | undefined;
   private ticking = false;
   private refreshing = false;
+  /** 同一窗口的导出操作串行处理，避免重复打开目录选择器。 */
+  private exporting = false;
   /** 交接与卡片维护共用一个在途操作，不阻塞额度监控，也不重复启动。 */
   private maintenanceWork: Promise<void> | undefined;
   /** 自动额度批次结束后仍需在维护中更新卡片展示。 */
@@ -196,6 +198,63 @@ export class Runtime implements vscode.Disposable {
       await this.refreshAll();
     }
     return count;
+  }
+  /**
+   * 将全部已保存账号分别导出为官方 auth.json 内容，包含已停用的账号。
+   * - args: 无参数，由本机目录选择器确定导出位置。
+   * - return: 成功写出的账号数；取消、没有账号或重复点击时为 0。
+   * - raise: 目录创建和选择器错误传播；单账号读取或写入失败以账号名汇总，其余账号继续导出。
+   */
+  async exportAccounts(): Promise<number> {
+    if (this.exporting) {
+      this.notice("正在导出账号，请等待本次导出完成。");
+      return 0;
+    }
+    this.exporting = true;
+    try {
+      const { accounts } = await this.store.state();
+      if (!accounts.length) {
+        this.notice("还没有可导出的账号，请先导入账号。");
+        return 0;
+      }
+      const selected = await vscode.window.showOpenDialog({
+        title: "选择导出位置（每个账号一个 JSON 文件，含登录凭据）",
+        canSelectFiles: false,
+        canSelectFolders: true,
+        canSelectMany: false,
+        openLabel: "导出全部账号",
+      });
+      if (!selected?.[0]) {
+        this.notice("已取消导出。");
+        return 0;
+      }
+      const directory = await mkdtemp(join(selected[0].fsPath, "codex-auth-"));
+      let count = 0;
+      const failed: string[] = [];
+      for (const [index, account] of accounts.entries()) {
+        const name = account.email.replace(/[^a-zA-Z0-9@._-]/g, "_").slice(0, 80);
+        const file = join(directory, `${String(index + 1).padStart(2, "0")}-${name}.auth.json`);
+        try {
+          await withLock(this.store.directory, `credential-${account.id}`, async () => {
+            const auth = await this.credentials.load(account.id);
+            if (!auth.tokens.refresh_token ||
+              (auth.last_refresh !== undefined && !Number.isFinite(Date.parse(auth.last_refresh)))) {
+              throw new Error("此账号缺少有效的刷新凭据或刷新时间。");
+            }
+            await atomicJson(file, auth);
+          });
+          count++;
+        } catch {
+          failed.push(account.email);
+        }
+      }
+      this.notice(
+        `导出完成：成功 ${count}/${accounts.length} 个账号${failed.length ? `，失败 ${failed.length} 个（${failed.join("、")}，请检查登录状态及目录权限）` : ""}。保存位置：${directory}`,
+      );
+      return count;
+    } finally {
+      this.exporting = false;
+    }
   }
   /** 刷新单账号额度并安全保存轮换凭据；输入账号元数据；无返回；失败转为账号错误，绝不伪造额度。 */
   private async refreshOne(account: Account): Promise<void> {

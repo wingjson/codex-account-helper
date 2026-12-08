@@ -2,7 +2,7 @@
   "name": "codex-account-helper",
   "displayName": "AI账号助手",
   "description": "AI account assistant with configurable coordination, execution, reviews and account recovery for VS Code.",
-  "version": "1.5.9-pre.67",
+  "version": "1.5.9-pre.68",
   "publisher": "local-tools",
   "license": "MIT",
   "engines": {
@@ -37,6 +37,10 @@
       {
         "command": "codexAccountHelper.import",
         "title": "AI账号助手：导入 auth.json"
+      },
+      {
+        "command": "codexAccountHelper.export",
+        "title": "AI账号助手：导出全部账号为 auth.json"
       },
       {
         "command": "codexAccountHelper.refresh",

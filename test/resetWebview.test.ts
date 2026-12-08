@@ -16,7 +16,7 @@ async function setup() {
   const messages: Record<string, unknown>[] = [];
   const ids = ['notice', 'count', 'queue-path', 'current-email', 'current-plan', 'current-order', 'current-quota', 'updated', 'accounts'];
   const settings = ['autoSwitchEnabled', 'autoResumeEnabled', 'hourlyThreshold', 'weeklyThreshold', 'refreshMinutes', 'currentRefreshSeconds'];
-  window.document.body.innerHTML = ids.map(id => `<div id="${id}"></div>`).join('') + ['import', 'refresh', 'refresh-login', 'recover'].map(id => `<button id="${id}"></button>`).join('') + settings.map(id => `<input id="${id}">`).join('');
+  window.document.body.innerHTML = ids.map(id => `<div id="${id}"></div>`).join('') + ['import', 'export', 'refresh', 'refresh-login', 'recover'].map(id => `<button id="${id}"></button>`).join('') + settings.map(id => `<input id="${id}">`).join('');
   Object.assign(window, { acquireVsCodeApi: () => ({ postMessage: (message: Record<string, unknown>) => messages.push(message) }) });
   window.eval(await readFile('media/panel.js', 'utf8'));
   const deliver = (accounts: Account[], activeId = 'active', message = '就绪') => window.dispatchEvent(new window.MessageEvent('message', { data: { type: 'state', accounts, activeId, settings: {}, pending: 0, message } }));
@@ -200,4 +200,10 @@ describe('manual reset card account UI', () => {
     up.click(); expect(messages.at(-1)).toEqual({ type: 'move', id: 'other', position: 0 });
     button(card('other'), '切换账号 →')!.click(); expect(messages.at(-1)).toEqual({ type: 'switch', id: 'other' });
   });
+});
+
+it("sends only an export action from the account toolbar", async () => {
+  const { window, messages } = await setup();
+  (window.document.getElementById("export") as HTMLButtonElement).click();
+  expect(messages.filter(message => message["type"] === "export")).toEqual([{ type: "export" }]);
 });

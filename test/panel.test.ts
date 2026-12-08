@@ -8,6 +8,7 @@ const ports = vi.hoisted(() => ({
   switchAccount: vi.fn(),
   refreshResets: vi.fn(),
   refreshLogin: vi.fn(),
+  exportAccounts: vi.fn(),
   useReset: vi.fn(),
   notice: vi.fn(),
   post: vi.fn(async (_value: unknown) => true),
@@ -68,6 +69,7 @@ it("面板中文可读，排序与时间设置传到宿主，拒绝越界时间"
     activeId: async () => "",
     refreshResets: ports.refreshResets,
     refreshLogin: ports.refreshLogin,
+    exportAccounts: ports.exportAccounts,
     switchAccount: ports.switchAccount,
     useReset: ports.useReset,
     recovery: { count: async () => 0 },
@@ -78,6 +80,7 @@ it("面板中文可读，排序与时间设置传到宿主，拒绝越界时间"
   expect(ports.html).toContain("轮换队列");
   expect(ports.html).toContain("当前账号额度检查");
   expect(ports.html).toContain("刷新登录");
+  expect(ports.html).toContain("导出全部账号");
   expect(ports.html).not.toMatch(/\?{3}/);
   // 直接等待宿主异步处理，确保收到的值通过同一实际handler校验。
   const handle = (
@@ -109,6 +112,8 @@ it("面板中文可读，排序与时间设置传到宿主，拒绝越界时间"
   expect(ports.switchAccount).toHaveBeenLastCalledWith(selected);
   await expect(handle({ type: "switch", id: selected, force: "true" })).rejects.toThrow("强制切换标记无效");
   expect(ports.switchAccount).toHaveBeenCalledTimes(2);
+  await handle({type:"export"});
+  expect(ports.exportAccounts).toHaveBeenCalledTimes(1);
   await handle({type:"refresh_login"});expect(ports.refreshLogin).toHaveBeenCalledTimes(1);
   await handle({type:"refresh_resets",id:selected});expect(ports.refreshResets).toHaveBeenCalledWith(selected);
   await handle({type:"use_reset",id:selected,creditId:"chosen-card",confirmed:true});

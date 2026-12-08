@@ -144,7 +144,7 @@ function resetCards(account) {
   section.append(automation, element("p", "reset-note", "手动使用仍需再次确认；自动使用只在本账号单独开启后生效。"));
   return section;
 }
-for (const id of ["import", "refresh", "recover"])
+for (const id of ["import", "export", "refresh", "recover"])
   byId(id).onclick = () => send(id);
 byId("refresh-login").onclick = () => send("refresh_login");
 for (const key of [

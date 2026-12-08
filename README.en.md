@@ -7,6 +7,7 @@ A local VS Code extension for Windows with Codex account switching, task recover
 ## Features
 
 - **Accounts and quota**: import local `auth.json` files, query official quota, reorder accounts, and select the next available account when a threshold is reached.
+- **Account export**: choose **导出全部账号** (Export all accounts) and a destination folder to save one official-format `*.auth.json` per account, including disabled accounts. These files contain login credentials and can be selected together when importing on another computer.
 - **Task recovery**: save identified conversations and running tasks before switching, then restore sidebar and editor positions after reloading. Completed, stopped and uncertain submissions retain their distinct handling to avoid duplicate execution.
 - **Context handoffs**: after compaction, wait for the current turn to finish, generate a bounded summary, activate a fresh conversation in the original location and close the old tab. History remains available. The new name is `date 续接 · original conversation name`. Previously compacted chats also qualify when observed working again; merely viewing history does not trigger a handoff. Keep recent user quotes, model, reasoning effort and permissions that can be inherited exactly.
 - **Project collaboration**: choose a coordinator, executor, planning peers and code reviewers. Codex, Claude Code, Grok, Antigravity and Claude Cage can coordinate planning and final acceptance. An empty coordinator uses the current conversation.

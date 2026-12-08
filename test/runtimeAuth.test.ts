@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as vscode from "vscode";
 import { parseAuth } from "../src/accounts";
 import type { AuthFile } from "../src/models";
 
-const ports = vi.hoisted(() => ({ native: vi.fn(), fetch: vi.fn(), owned: vi.fn() }));
+const ports = vi.hoisted(() => ({ native: vi.fn(), fetch: vi.fn(), owned: vi.fn(), exportDialog: vi.fn() }));
 vi.mock("vscode", () => ({
+  window: { showOpenDialog: ports.exportDialog },
   EventEmitter: class { event = () => ({ dispose() {} }); fire() {} dispose() {} },
   workspace: { workspaceFolders: [], getConfiguration: () => ({ get: (key: string, fallback: unknown) => key === "autoResumeEnabled" ? false : fallback }) },
 }));
@@ -33,6 +34,7 @@ beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "helper-auth-runtime-")); home = join(root, "home");
   await mkdir(home); vi.stubEnv("CODEX_HOME", home); vi.clearAllMocks();
   ports.owned.mockResolvedValue(undefined);
+  ports.exportDialog.mockReset().mockResolvedValue([{ fsPath: root }]);
   vi.spyOn(Provider.prototype, "quota").mockResolvedValue({ quota: { weekly: 90, checkedAt: Date.now() } });
   vi.spyOn(Provider.prototype, "listResetCredits").mockResolvedValue({ availableCount: 0, credits: [], checkedAt: Date.now() });
   ports.native.mockImplementation(async () => { await saveOfficial(makeAuth("a", 2)); });
@@ -169,4 +171,108 @@ it("a healthy active credential is synchronized by the periodic check without ro
   await (runtime as unknown as { tick(): Promise<void> }).tick();
   expect(ports.native).not.toHaveBeenCalled(); expect(ports.fetch).not.toHaveBeenCalled();
   expect((await runtime.store.auth(a.account.id)).tokens.refresh_token).toBe("fixture-a-r1");
+});
+
+it("exports one official-format file per account, including disabled accounts, with the latest local credentials", async () => {
+  const { runtime, a, b } = await setup();
+  const latestA = makeAuth("a", 2), latestB = makeAuth("b", 3);
+  await saveOfficial(latestA);
+  // Identical display names must still produce two independent files.
+  await runtime.store.update(state => ({ ...state, accounts: state.accounts.map(account => account.id === b.account.id ? { ...account, email: a.account.email, enabled: false } : account) }));
+  ports.owned.mockImplementation(async (account: { id: string }) => account.id === b.account.id ? { auth: latestB, renewalManaged: true } : undefined);
+  expect(await runtime.exportAccounts()).toBe(2);
+  const directories = (await readdir(root)).filter(name => name.startsWith("codex-auth-"));
+  expect(directories).toHaveLength(1);
+  const output = join(root, directories[0]!);
+  const files = await readdir(output);
+  expect(files).toHaveLength(2);
+  expect(new Set(files).size).toBe(2);
+  const actual: AuthFile[] = [];
+  for (const name of files.sort()) {
+    expect(name).toMatch(/\.auth\.json$/);
+    const data: unknown = JSON.parse(await readFile(join(output, name), "utf8"));
+    actual.push(parseAuth(data).auth);
+    expect(data).toEqual(parseAuth(data).auth);
+  }
+  expect(actual).toEqual([latestA, latestB]);
+  expect(JSON.parse(await readFile(official(), "utf8"))).toEqual(latestA);
+  expect(await runtime.store.auth(a.account.id)).toEqual(latestA);
+  expect(await runtime.store.auth(b.account.id)).toEqual(latestB);
+  expect(ports.native).not.toHaveBeenCalled();
+  expect(ports.fetch).not.toHaveBeenCalled();
+  expect(runtime.message).toContain("成功 2/2");
+  expect(runtime.message).toContain(output);
+  expect(runtime.message).not.toContain(latestA.tokens.refresh_token!);
+});
+
+it("cancelling export leaves credentials unread and writes no export directory", async () => {
+  const { runtime } = await setup();
+  ports.exportDialog.mockResolvedValue(undefined);
+  const load = vi.spyOn(runtime.store, "auth");
+  expect(await runtime.exportAccounts()).toBe(0);
+  expect(load).not.toHaveBeenCalled();
+  expect((await readdir(root)).filter(name => name.startsWith("codex-auth-"))).toEqual([]);
+});
+
+it("reports failed accounts without exposing error contents and exports the remaining files", async () => {
+  const { runtime, b } = await setup();
+  const readAuth = runtime.store.auth.bind(runtime.store);
+  vi.spyOn(runtime.store, "auth").mockImplementation(async id => {
+    if (id === b.account.id) { throw new Error("fixture-secret-must-not-leak"); }
+    return readAuth(id);
+  });
+  expect(await runtime.exportAccounts()).toBe(1);
+  const directory = (await readdir(root)).find(name => name.startsWith("codex-auth-"))!;
+  expect(await readdir(join(root, directory))).toHaveLength(1);
+  expect(runtime.message).toContain("失败 1 个");
+  expect(runtime.message).toContain(b.account.email);
+  expect(runtime.message).not.toContain("fixture-secret-must-not-leak");
+});
+
+it("exports fresh batches on retry while keeping existing files intact and sanitizes filenames", async () => {
+  const { runtime } = await setup();
+  await runtime.store.update(state => ({ ...state, accounts: state.accounts.map(account => ({ ...account, email: "../CON\\forbidden:*?" })) }));
+  expect(await runtime.exportAccounts()).toBe(2);
+  const oldDirectory = (await readdir(root)).find(name => name.startsWith("codex-auth-"))!;
+  const oldNames = await readdir(join(root, oldDirectory));
+  const oldContents = await Promise.all(oldNames.map(name => readFile(join(root, oldDirectory, name), "utf8")));
+  expect(await runtime.exportAccounts()).toBe(2);
+  const directories = (await readdir(root)).filter(name => name.startsWith("codex-auth-"));
+  expect(directories).toHaveLength(2);
+  expect(await Promise.all(oldNames.map(name => readFile(join(root, oldDirectory, name), "utf8")))).toEqual(oldContents);
+  expect(oldNames.every(name => !/[\\/:*?"<>|]/.test(name))).toBe(true);
+});
+
+it("does not label an account without a refresh token as an official portable login", async () => {
+  const { runtime, a, b } = await setup();
+  const incomplete = { ...b.auth, tokens: { ...b.auth.tokens } };
+  delete incomplete.tokens.refresh_token;
+  await runtime.store.saveAuth(b.account.id, incomplete);
+  expect(await runtime.exportAccounts()).toBe(1);
+  const directory = (await readdir(root)).find(name => name.startsWith("codex-auth-"))!;
+  const files = await readdir(join(root, directory));
+  expect(files).toHaveLength(1);
+  expect(parseAuth(JSON.parse(await readFile(join(root, directory, files[0]!), "utf8"))).account.id).toBe(a.account.id);
+  expect(runtime.message).toContain(b.account.email);
+});
+
+it("prevents duplicate folder dialogs while an export is pending and allows a later retry", async () => {
+  const { runtime } = await setup();
+  let finish!: (value: undefined) => void;
+  ports.exportDialog.mockReturnValue(new Promise<undefined>(resolve => { finish = resolve; }));
+  const exporting = runtime.exportAccounts();
+  await vi.waitFor(() => expect(ports.exportDialog).toHaveBeenCalledOnce());
+  expect(await runtime.exportAccounts()).toBe(0);
+  expect(ports.exportDialog).toHaveBeenCalledOnce();
+  finish(undefined);
+  expect(await exporting).toBe(0);
+  ports.exportDialog.mockResolvedValue([{ fsPath: root }]);
+  expect(await runtime.exportAccounts()).toBe(2);
+});
+
+it("an empty account library reports that there is nothing to export", async () => {
+  const { runtime } = await setup();
+  await runtime.store.update(state => ({ ...state, accounts: [] }));
+  expect(await runtime.exportAccounts()).toBe(0);
+  expect(ports.exportDialog).not.toHaveBeenCalled();
 });
