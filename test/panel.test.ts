@@ -9,6 +9,9 @@ const ports = vi.hoisted(() => ({
   refreshResets: vi.fn(),
   refreshLogin: vi.fn(),
   exportAccounts: vi.fn(),
+  antigravityCapture: vi.fn(),
+  antigravityAdd: vi.fn(),
+  antigravitySwitch: vi.fn(),
   useReset: vi.fn(),
   notice: vi.fn(),
   post: vi.fn(async (_value: unknown) => true),
@@ -70,6 +73,7 @@ it("面板中文可读，排序与时间设置传到宿主，拒绝越界时间"
     refreshResets: ports.refreshResets,
     refreshLogin: ports.refreshLogin,
     exportAccounts: ports.exportAccounts,
+    antigravity: {view: async () => ({accounts: []}), refresh: ports.antigravityCapture, add: ports.antigravityAdd, switchAccount: ports.antigravitySwitch},
     switchAccount: ports.switchAccount,
     useReset: ports.useReset,
     recovery: { count: async () => 0 },
@@ -114,6 +118,13 @@ it("面板中文可读，排序与时间设置传到宿主，拒绝越界时间"
   expect(ports.switchAccount).toHaveBeenCalledTimes(2);
   await handle({type:"export"});
   expect(ports.exportAccounts).toHaveBeenCalledTimes(1);
+  await handle({type:"antigravity_capture"});
+  await handle({type:"antigravity_add"});
+  await handle({type:"antigravity_switch",id:selected});
+  expect(ports.antigravityCapture).toHaveBeenCalledOnce();
+  expect(ports.antigravityAdd).toHaveBeenCalledOnce();
+  expect(ports.antigravitySwitch).toHaveBeenCalledWith(selected);
+  await expect(handle({type:"antigravity_switch",id:"invalid"})).rejects.toThrow("标识");
   await handle({type:"refresh_login"});expect(ports.refreshLogin).toHaveBeenCalledTimes(1);
   await handle({type:"refresh_resets",id:selected});expect(ports.refreshResets).toHaveBeenCalledWith(selected);
   await handle({type:"use_reset",id:selected,creditId:"chosen-card",confirmed:true});

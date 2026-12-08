@@ -14,9 +14,9 @@ afterEach(async () => { for (const window of windows.splice(0)) { await window.h
 async function setup() {
   const window = new Window(); windows.push(window);
   const messages: Record<string, unknown>[] = [];
-  const ids = ['notice', 'count', 'queue-path', 'current-email', 'current-plan', 'current-order', 'current-quota', 'updated', 'accounts'];
+  const ids = ['notice', 'count', 'queue-path', 'current-email', 'current-plan', 'current-order', 'current-quota', 'updated', 'accounts', 'antigravity-accounts'];
   const settings = ['autoSwitchEnabled', 'autoResumeEnabled', 'hourlyThreshold', 'weeklyThreshold', 'refreshMinutes', 'currentRefreshSeconds'];
-  window.document.body.innerHTML = ids.map(id => `<div id="${id}"></div>`).join('') + ['import', 'export', 'refresh', 'refresh-login', 'recover'].map(id => `<button id="${id}"></button>`).join('') + settings.map(id => `<input id="${id}">`).join('');
+  window.document.body.innerHTML = ids.map(id => `<div id="${id}"></div>`).join('') + ['import', 'export', 'refresh', 'refresh-login', 'recover', 'antigravity-capture', 'antigravity-add'].map(id => `<button id="${id}"></button>`).join('') + settings.map(id => `<input id="${id}">`).join('');
   Object.assign(window, { acquireVsCodeApi: () => ({ postMessage: (message: Record<string, unknown>) => messages.push(message) }) });
   window.eval(await readFile('media/panel.js', 'utf8'));
   const deliver = (accounts: Account[], activeId = 'active', message = '就绪') => window.dispatchEvent(new window.MessageEvent('message', { data: { type: 'state', accounts, activeId, settings: {}, pending: 0, message } }));
@@ -200,6 +200,23 @@ describe('manual reset card account UI', () => {
     up.click(); expect(messages.at(-1)).toEqual({ type: 'move', id: 'other', position: 0 });
     button(card('other'), '切换账号 →')!.click(); expect(messages.at(-1)).toEqual({ type: 'switch', id: 'other' });
   });
+});
+
+it("sends distinct Antigravity capture, add and account-specific switch actions", async () => {
+  const {window,messages,deliver} = await setup();
+  deliver([]);
+  const state = {type:"state",accounts:[],settings:{},pending:0,message:"就绪",antigravity:{
+    accounts:[{id:"fixture-a",email:"one@example.invalid"},{id:"fixture-b",email:"two@example.invalid"}],currentId:"fixture-a",
+  }};
+  window.dispatchEvent(new window.MessageEvent("message",{data:state}));
+  (window.document.getElementById("antigravity-capture") as HTMLButtonElement).click();
+  (window.document.getElementById("antigravity-add") as HTMLButtonElement).click();
+  const buttons=Array.from(window.document.querySelectorAll(".antigravity-account button")) as HTMLButtonElement[];
+  expect(buttons[0].disabled).toBe(true);
+  buttons[1].click(); buttons[1].click();
+  expect(messages.filter(message => String(message.type).startsWith("antigravity_"))).toEqual([
+    {type:"antigravity_capture"},{type:"antigravity_add"},{type:"antigravity_switch",id:"fixture-b"},
+  ]);
 });
 
 it("sends only an export action from the account toolbar", async () => {

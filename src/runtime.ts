@@ -16,6 +16,8 @@ import { CockpitCredentials } from "./cockpitCredentials";
 import { bridgeViews, refreshOfficialAuth } from "./bridge";
 import type { AgentClient } from "./agents/client";
 import { ContextHandoffRuntime } from "./contextHandoffRuntime";
+import { AntigravityAccounts } from "./antigravityAccounts";
+import { AntigravityNative } from "./antigravityNative";
 
 export interface Settings {
   /** 是否按额度自动切号。 */ autoSwitch: boolean;
@@ -42,6 +44,8 @@ export function settings(): Settings {
 /** 本机额度轮换和重载编排，所有 UI 与命令共享同一个运行对象。 */
 export class Runtime implements vscode.Disposable {
   readonly store: Store;
+  /** VS Code 版 Antigravity 的独立个人账号管理。 */
+  readonly antigravity: AntigravityAccounts;
   readonly recovery: Recovery;
   readonly views: WindowViews;
   private initializing = true;
@@ -93,6 +97,11 @@ export class Runtime implements vscode.Disposable {
   constructor(private readonly context: vscode.ExtensionContext, private readonly agentJobs?: Pick<AgentClient, "prepareCodexAuthSwitch" | "finishCodexAuthSwitch">,
     private readonly trace: (message: string) => void = () => {}) {
     this.store = new Store(context);
+    this.antigravity = new AntigravityAccounts(context, this.store.directory, message => this.notice(message),
+      new AntigravityNative(() => context.extensionUri.fsPath, async () => {
+        if (this.switching || this.reloading) {throw new Error("本窗口正在处理账号或重载，请稍后重试。");}
+        await this.performReload(true);
+      }));
     const proxy = vscode.workspace
       .getConfiguration("http")
       .get<string>("proxy");
@@ -157,6 +166,7 @@ export class Runtime implements vscode.Disposable {
     } else {
       this.initializing = false;
     }
+    void this.antigravity.confirmPending().catch(() => this.notice("Antigravity 切换尚未确认，请读取当前登录检查。"));
     this.changed.fire();
   }
   /** 展示状态；输入中文文本；无返回；不抛约定异常。 */
@@ -591,7 +601,7 @@ export class Runtime implements vscode.Disposable {
     }
     await this.performReload();
   }
-  /** 等待原恢复结束后保存快照并重载；force 仅由显式手动强制切号传入，保留旧页面并跳过就绪门槛；返回 void；保存、任务暂停及命令错误传播。 */
+  /** 等待原恢复结束后保存快照并重载；force 由显式手动强制切号或 Antigravity 手动切号传入，保留旧页面并跳过就绪门槛；返回 void；保存、任务暂停及命令错误传播。 */
   private async performReload(force = false): Promise<void> {
     if (this.reloading) {
       return;

@@ -144,6 +144,33 @@ function resetCards(account) {
   section.append(automation, element("p", "reset-note", "手动使用仍需再次确认；自动使用只在本账号单独开启后生效。"));
   return section;
 }
+/** 只展示已保存的 Google 账号，所有登录操作由宿主执行。 */
+function renderAntigravity(view) {
+  const container = byId("antigravity-accounts");
+  container.replaceChildren();
+  const accounts = view?.accounts ?? [];
+  byId("antigravity-add").disabled = !!view?.pendingId;
+  if (!accounts.length) container.append(element("p", "hint", "先保存当前已登录的账号，再添加另一个 Google 账号。"));
+  if (view?.pendingId) container.append(element("p", "hint", "切换待重载确认，可在重载后读取当前登录检查。"));
+  for (const account of accounts) {
+    const item = element("article", "antigravity-account");
+    const identity = element("div");
+    identity.append(element("strong", "", account.email));
+    const current = account.id === view?.currentId;
+    if (current) identity.append(element("small", "", "本窗口已确认"));
+    item.append(identity);
+    const button = element("button", "secondary", current ? "当前账号" : "切换账号");
+    button.disabled = current || !!view?.pendingId;
+    button.onclick = () => {
+      button.disabled = true;
+      send("antigravity_switch", { id: account.id });
+    };
+    item.append(button);
+    container.append(item);
+  }
+}
+byId("antigravity-capture").onclick = () => send("antigravity_capture");
+byId("antigravity-add").onclick = () => send("antigravity_add");
 for (const id of ["import", "export", "refresh", "recover"])
   byId(id).onclick = () => send(id);
 byId("refresh-login").onclick = () => send("refresh_login");
@@ -166,6 +193,7 @@ for (const key of [
 window.addEventListener("message", (event) => {
   const state = event.data;
   if (state?.type !== "state") return;
+  renderAntigravity(state.antigravity);
   byId("notice").textContent =
     state.message + (state.pending ? ` · 待确认恢复 ${state.pending} 项` : "");
   byId("count").textContent = String(state.accounts.length);

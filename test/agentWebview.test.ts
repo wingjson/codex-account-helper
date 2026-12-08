@@ -12,7 +12,7 @@ afterEach(async()=>{for(const window of windows.splice(0)){await window.happyDOM
 async function setup(){
  const window=new Window();windows.push(window);const messages:Record<string,unknown>[]=[];
  window.document.body.dataset.pane='accounts';
- window.document.body.innerHTML='<button id="tab-accounts"></button><button id="tab-team"></button><div id="accounts-pane"></div>'+teamMarkup()+['import','export','refresh','refresh-login','recover','autoSwitchEnabled','autoResumeEnabled','hourlyThreshold','weeklyThreshold','refreshMinutes','currentRefreshSeconds'].map(id=>`<input id="${id}">`).join('');
+ window.document.body.innerHTML='<button id="tab-accounts"></button><button id="tab-team"></button><div id="accounts-pane"></div>'+teamMarkup()+['import','export','refresh','refresh-login','recover','antigravity-capture','antigravity-add','autoSwitchEnabled','autoResumeEnabled','hourlyThreshold','weeklyThreshold','refreshMinutes','currentRefreshSeconds'].map(id=>`<input id="${id}">`).join('');
  Object.assign(window,{acquireVsCodeApi:()=>({postMessage:(value:Record<string,unknown>)=>messages.push(value)})});
  window.eval(await readFile('media/panel.js','utf8')+'\n'+await readFile('media/team.js','utf8'));
  const element=(id:string)=>window.document.getElementById(id)!;

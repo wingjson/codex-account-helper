@@ -6,9 +6,10 @@ import type * as vscode from "vscode";
 import { parseAuth } from "../src/accounts";
 import type { AuthFile } from "../src/models";
 
-const ports = vi.hoisted(() => ({ native: vi.fn(), fetch: vi.fn(), owned: vi.fn(), exportDialog: vi.fn() }));
+const ports = vi.hoisted(() => ({ native: vi.fn(), fetch: vi.fn(), owned: vi.fn(), exportDialog: vi.fn(), command: vi.fn() }));
 vi.mock("vscode", () => ({
   window: { showOpenDialog: ports.exportDialog },
+  commands: { executeCommand: ports.command },
   EventEmitter: class { event = () => ({ dispose() {} }); fire() {} dispose() {} },
   workspace: { workspaceFolders: [], getConfiguration: () => ({ get: (key: string, fallback: unknown) => key === "autoResumeEnabled" ? false : fallback }) },
 }));
@@ -275,4 +276,15 @@ it("an empty account library reports that there is nothing to export", async () 
   await runtime.store.update(state => ({ ...state, accounts: [] }));
   expect(await runtime.exportAccounts()).toBe(0);
   expect(ports.exportDialog).not.toHaveBeenCalled();
+});
+
+it('Antigravity account reload preserves Codex window snapshots even in an Antigravity-only window', async () => {
+ const {runtime}=await setup();
+ const capture=vi.spyOn(runtime.views,'capture').mockResolvedValue([]);
+ const prepare=vi.spyOn(runtime.recovery,'prepareReload').mockResolvedValue(undefined);
+ const native=(runtime.antigravity as unknown as {native:{reload():Promise<void>}}).native;
+ await native.reload();
+ expect(capture).toHaveBeenCalledWith(true,true);
+ expect(prepare).toHaveBeenCalledWith([]);
+ expect(ports.command).toHaveBeenCalledWith('workbench.action.reloadWindow');
 });
