@@ -88,8 +88,8 @@ export class WindowViews {
     const saved = await this.store.views(this.key);
     return saved.pending && saved.items.length > 0;
   }
-  /** 保存本窗口页面，返回这份快照的会话 ID，供切号逐一核实。force 仅用于显式强制重载。 */
-  async capture(prepare = false, force = false): Promise<string[]> {
+  /** 保存本窗口页面，返回会话 ID。force 仅用于显式强制重载；observed 是刚从当前窗口核实的页面位置；读取或落盘失败传播。 */
+  async capture(prepare = false, force = false, observed?: SavedView[]): Promise<string[]> {
     if (force && !prepare) {throw new Error("强制捕获仅允许用于手动重载准备。");}
     const previous = await this.store.views(this.key);
     if (previous.pending && !prepare) {
@@ -103,7 +103,7 @@ export class WindowViews {
       for (const item of [...previous.items, ...items]) {merged.set(`${item.surface}:${item.column}:${item.id}`, item);}
       items = [...merged.values()];
     } else {
-      items = await currentViews();
+      items = observed ?? await currentViews();
     }
     if (
       previous.pending &&

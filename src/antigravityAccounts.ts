@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { atomicJson, readJson, withLock } from "./coordination";
 import { record } from "./models";
-import { AntigravityNative, type AntigravityPort } from "./antigravityNative";
+import { AntigravityNative, type AntigravityPort, type AntigravityQuota, type AntigravityStatus } from "./antigravityNative";
 
 /** 已保存的 Antigravity 个人账号；此模型可发送到面板。 */
 export interface AntigravityAccount {
@@ -11,6 +11,10 @@ export interface AntigravityAccount {
   /** 原生安全存储与官方服务共同确认的邮箱。 */ email: string;
   /** 官方记录中的登录模式，切换时保持原值。 */ method: string;
   /** 最近保存此账号凭据的 Unix 毫秒。 */ savedAt: number;
+  /** 官方面板确认的套餐名；未查到时缺失。 */ plan?: string;
+  /** 最后一次确认的额度，用于在切换前查看历史数据。 */ quota?: AntigravityQuota;
+  /** 当前账号最近一次查询额度失败。 */ quotaUnavailable?: true;
+  /** 用户从 Google One 核对的到期日期，格式 YYYY-MM-DD。 */ subscriptionDate?: string;
 }
 
 /** Antigravity 的独立非敏感索引。 */
@@ -25,7 +29,7 @@ export interface AntigravityView extends AccountState {
 }
 
 /** 校验当前原生个人账号记录；输入安全存储原文；返回身份元数据；格式异常抛脱敏 Error。 */
-export function antigravityIdentity(raw: string): Omit<AntigravityAccount, "savedAt"> {
+export function antigravityIdentity(raw: string): Pick<AntigravityAccount, "id" | "email" | "method"> {
   try {
     const value = record(JSON.parse(raw) as unknown), token = record(value?.["token"]);
     const email = value?.["id_token_email"], method = value?.["auth_method"];
@@ -74,29 +78,41 @@ export class AntigravityAccounts {
     return { ...await this.state(), currentId: this.currentId };
   }
 
-  /** 保存一份已核对的原生记录；输入原文与最新索引；返回更新后的索引和账号身份；安全存储/文件错误传播。 */
-  private async save(raw: string, state: AccountState): Promise<{ state: AccountState; account: AntigravityAccount }> {
-    const account = { ...antigravityIdentity(raw), savedAt: Date.now() };
+  /** 保存已验证的原生记录与展示信息；输入原文、索引和官方状态；返回更新结果，存储错误传播。 */
+  private async save(raw: string, state: AccountState, status: AntigravityStatus, confirm: boolean): Promise<AntigravityAccount> {
+    const identity = antigravityIdentity(raw);
+    const known = state.accounts.find(value => value.id === identity.id);
+    const account: AntigravityAccount = {
+      ...known, ...identity, savedAt: Date.now(),
+      plan: status.plan ?? known?.plan,
+      quota: status.quota ?? known?.quota,
+      quotaUnavailable: status.quotaUnavailable,
+    };
     await this.context.secrets.store("antigravity.account." + account.id, raw);
-    const known = state.accounts.some(value => value.id === account.id);
-    const next = { ...state, accounts: known ? state.accounts.map(value => value.id === account.id ? account : value) : [...state.accounts, account] };
-    await atomicJson(this.file, next);
-    return { state: next, account };
+    const accounts = known
+      ? state.accounts.map(value => value.id === account.id ? account : value)
+      : [...state.accounts, account];
+    await atomicJson(this.file, { accounts, pendingId: confirm ? undefined : state.pendingId });
+    return account;
   }
 
-  /** 在持有账号锁时确认并保存当前登录；输入最新索引；返回原文、身份和更新索引；身份不一致和存储错误传播。 */
-  private async capture(state: AccountState): Promise<{ state: AccountState; raw: string | null; account?: AntigravityAccount }> {
-    const status = await this.native.status();
+  /** 确认并保存当前登录；输入索引、是否只处理已保存账号、是否确认切换；返回原文和身份；不一致及存储错误传播。 */
+  private async capture(state: AccountState, onlySaved = false, confirm = false): Promise<{ raw: string | null; account?: AntigravityAccount }> {
+    const status = await this.native.status(true);
     const raw = await this.native.read();
-    if (!status.email) {this.currentId = undefined; return { state, raw };}
+    if (!status.email) {this.currentId = undefined; return { raw };}
     if (!raw) {throw new Error("Antigravity 原生登录与安全存储尚未同步，请稍后重新读取。");}
     const identity = antigravityIdentity(raw);
     if (identity.email.toLowerCase() !== status.email.toLowerCase()) {
       throw new Error("Antigravity 插件与安全存储的账号不一致，请先在官方侧栏核对登录。");
     }
-    const saved = await this.save(raw, state);
-    this.currentId = saved.account.id;
-    return { ...saved, raw };
+    if (onlySaved && !state.accounts.some(account => account.id === identity.id)) {
+      this.currentId = undefined;
+      return { raw };
+    }
+    const account = await this.save(raw, state, status, confirm);
+    this.currentId = account.id;
+    return { account, raw };
   }
 
   /** 串行处理用户账号操作；输入异步操作；返回 void；重复点击拒绝，操作/锁错误传播。 */
@@ -107,15 +123,49 @@ export class AntigravityAccounts {
     finally {this.busy = false;}
   }
 
-  /** 读取并保存当前原生账号，可用于添加或刷新凭据；无输入/返回；原生身份和存储错误传播。 */
-  async refresh(): Promise<void> {
+  /** 保存当前账号或刷新已保存账号；onlySaved 默认为 false；返回 void；身份和存储错误传播。 */
+  async refresh(onlySaved = false): Promise<void> {
     await this.operate(async () => {
-      const before = await this.state(), result = await this.capture(before);
-      if (!result.account) {this.notice("Antigravity 尚未登录，请先在官方侧栏登录。"); return;}
-      await atomicJson(this.file, { accounts: result.state.accounts });
-      const missed = before.pendingId && before.pendingId !== result.account.id;
-      this.notice(`已保存 Antigravity 账号 ${result.account.email}。${missed ? "上次切换目标尚未生效，已按官方当前登录更新状态。" : ""}`);
+      const before = await this.state(), result = await this.capture(before, onlySaved, true);
+      if (!result.account) {
+        this.notice(onlySaved ? "请先登录并保存当前 Antigravity 账号。" : "Antigravity 尚未登录，请先在官方侧栏登录。");
+        return;
+      }
+      if (before.pendingId && before.pendingId !== result.account.id) {
+        this.notice("Antigravity 上次切换目标尚未生效。已按官方当前登录更新账号卡片。");
+      } else if (onlySaved && result.account.quotaUnavailable) {
+        this.notice("Antigravity 已确认当前账号，暂时查不到额度。");
+      } else {
+        this.notice(onlySaved ? "Antigravity 当前账号已更新。" : `已保存 Antigravity 账号 ${result.account.email}。`);
+      }
     });
+  }
+
+  /** 更新该账号的手工订阅日期；输入保存的账号 ID；取消时原样返回；找不到账号或存储失败时抛 Error。 */
+  async editSubscriptionDate(id: string): Promise<void> {
+    const account = (await this.state()).accounts.find(value => value.id === id);
+    if (!account) {throw new Error("该 Antigravity 账号尚未保存。");}
+    const valid = (value: string): boolean => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {return false;}
+      const date = new Date(value);
+      return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+    };
+    const value = await vscode.window.showInputBox({
+      title: "填写 Antigravity 订阅到期日",
+      prompt: "以 Google One 上的日期为准，清空后确认可移除记录。",
+      placeHolder: "YYYY-MM-DD",
+      value: account.subscriptionDate,
+      validateInput: input => !input.trim() || valid(input.trim()) ? undefined : "请输入真实日期，格式 YYYY-MM-DD。",
+    });
+    if (value === undefined) {return;}
+    const date = value.trim();
+    if (date && !valid(date)) {throw new Error("Antigravity 订阅日期格式无效。");}
+    await this.operate(async () => {
+      const state = await this.state();
+      const accounts = state.accounts.map(value => value.id === id ? {...value, subscriptionDate: date || undefined} : value);
+      await atomicJson(this.file, {...state, accounts});
+    });
+    this.notice("Antigravity 订阅日期已更新。");
   }
 
   /** 保存当前身份后打开官方另一账号登录；无输入/返回；有在途任务或原生退出失败时拒绝。 */
@@ -147,7 +197,8 @@ export class AntigravityAccounts {
       const current = await this.capture(state);
       if (current.account?.id === id) {this.notice("当前已经是所选 Antigravity 账号。"); return;}
       await this.native.assertIdle();
-      await atomicJson(this.file, { ...current.state, pendingId: id });
+      const captured = await this.state();
+      await atomicJson(this.file, { ...captured, pendingId: id });
       try {await this.native.exchange(current.raw, target);}
       catch (error) {
         this.currentId = undefined;
@@ -157,7 +208,7 @@ export class AntigravityAccounts {
         if (after !== null && antigravityIdentity(after).id === id) {
           throw new Error("Antigravity 目标登录已写入，请重载窗口后确认。");
         }
-        await atomicJson(this.file, current.state);
+        await atomicJson(this.file, captured);
         throw error;
       }
       this.currentId = undefined;
@@ -167,8 +218,15 @@ export class AntigravityAccounts {
     });
   }
 
-  /** 重载后只确认已有待确认切换；无输入/返回；原生/存储错误传播，不重复写入登录。 */
-  async confirmPending(): Promise<void> {
-    if ((await this.state()).pendingId) {await this.refresh();}
+  /** 启动时更新已保存的当前账号并确认切换；无参数和返回；查询和存储错误传播。 */
+  async refreshSavedCurrent(): Promise<void> {
+    if (!(await this.state()).accounts.length) {return;}
+    await this.operate(async () => {
+      const state = await this.state();
+      const result = await this.capture(state, true, true);
+      if (state.pendingId && result.account) {
+        this.notice(state.pendingId === result.account.id ? "Antigravity 已切换到所选账号。" : "Antigravity 上次切换目标尚未生效。");
+      }
+    });
   }
 }

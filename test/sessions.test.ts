@@ -129,6 +129,14 @@ it("waits for the window and the journal to agree after restart before treating 
     expect(disputed.running).toBeUndefined();
     windowPorts.execute.mockResolvedValue({id, path: journal, running: false, turnId: "later-turn", turnStatus: "completed"});
     expect(await readSessionState(id)).toMatchObject({outcome: "completed", turnId: "later-turn"});
+
+    const started = JSON.stringify({type: "event_msg", payload: {type: "task_started", turn_id: "later-turn"}});
+    windowPorts.execute.mockResolvedValue({id, path: journal, running: false, turnId: "later-turn", turnStatus: "interrupted"});
+    await writeFile(journal, started);
+    expect(await readSessionState(id)).toMatchObject({outcome: "interrupted", running: false, turnId: "later-turn"});
+    const stopped = JSON.stringify({type: "event_msg", payload: {type: "turn_aborted", turn_id: "later-turn", reason: "interrupted"}});
+    await writeFile(journal, started + "\n" + stopped);
+    expect(await readSessionState(id)).toMatchObject({outcome: "stopped", running: false, turnId: "later-turn"});
   } finally {
     db.close();
     windowPorts.execute.mockReset();

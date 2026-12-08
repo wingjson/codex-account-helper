@@ -1,7 +1,7 @@
 // 本机页面定位和官方登录刷新适配。只返回路由及脱敏登录状态，不返回认证令牌或对话正文。
 exports.summaryPrompt = "当前对话首次压缩后需要交接到全新对话。此轮仅生成交接摘要，不调用工具、不修改文件、不提交推送、不派发或重复执行任务。按以下项目整理当前有效状态：1.用户目标、授权范围和最新纠正；2.禁止事项、已否决或已撤回方案及其原因；3.准确工作区/分支和已改文件；4.已有工具证据支持的验证结果，与未验证内容、前助手判断分开；5.未完成步骤、阻塞及下一步。用户后来的纠正覆盖早先方案，不能把助手自行提出的设计或声称完成当作用户确认或已验证事实。此轮不能重新验证代码，只如实转述已有证据并标出不确定内容。保留已有协作 taskId/runId/stepKey/cursor，标明在跑任务，禁止重新派发。不要包含密钥、令牌、认证文件内容或完整历史。若原任务已完成 status=complete；仍有已授权且无阻塞的工作 status=continue；等待权限/输入或已停止则用 blocked/paused。输出严格 JSON：{\"status\":\"continue|complete|blocked|paused\",\"summary\":\"不超过12000字符的完整交接摘要\"}。";
 const COMMAND = "codexAccountHelper.bridge";
-exports.recoveryPrompt = "继续刚才因切换账号而中断的任务。先核对已有进度，仅完成尚未完成的部分。";
+exports.recoveryPrompt = "继续刚才中断的任务。先核对已有进度，仅完成尚未完成的部分。";
 // 两个扩展使用同一窗口键。扩展名是日志目录的最后一级，不参与计算。
 exports.recoveryWorkspaceKey = (home, logDirectory, workspaceFile, folders) => {
   const { dirname } = require("node:path");
@@ -27,6 +27,7 @@ exports.install = (provider, vscode, context, verifyProvider = false) => {
   // 官方队列保留原消息和顺序；助手只暂缓该会话的自动派发。
   const queue = provider.hostedManager?.manager?.getTurnCoordinator?.();
   const queueHolds = new Map();
+  const autoResume = () => vscode.workspace?.getConfiguration("codexAccountHelper").get("autoResumeEnabled", true);
   function releaseQueue(id) {
     const held = queueHolds.get(id);
     if (held) {queueHolds.delete(id); held.lease.unsubscribe();}
@@ -54,7 +55,7 @@ exports.install = (provider, vscode, context, verifyProvider = false) => {
     });
   }
   // 在页面获准回放队列之前接回上一个进程已确认暂停的会话。
-  if (queue && context.logUri && context.globalStorageUri && vscode.workspace.getConfiguration("codexAccountHelper").get("autoResumeEnabled", true)) {
+  if (queue && context.logUri && context.globalStorageUri && autoResume()) {
     const path = require("node:path");
     const home = path.resolve(process.env.CODEX_HOME?.trim().replace(/^['"]|['"]$/g, "") ?? path.join(require("node:os").homedir(), ".codex"));
     const key = exports.recoveryWorkspaceKey(home, context.logUri.fsPath, vscode.workspace.workspaceFile?.toString() ?? "",
@@ -219,7 +220,7 @@ exports.install = (provider, vscode, context, verifyProvider = false) => {
       ...(settings.serviceTier ? { serviceTier: settings.serviceTier } : {}),
     });
   }
-  function contextRequest(method, params, freshSettings) {
+  function ensureContextProvider() {
     const connection = provider.codexMcpConnection;
     if (typeof connection?.registerProvider !== "function" || typeof connection?.sendRequest !== "function") {
       throw new Error("当前官方版本没有可核对的新会话入口，未创建。");
@@ -240,6 +241,10 @@ exports.install = (provider, vscode, context, verifyProvider = false) => {
             if (held && !held.starting && turn && turn !== held.turnId) releaseQueue(id);
             freshThreads.delete(id);
             for (const pending of contextRequests.values()) pending.startedThreads?.add(id);
+            if (!disposed && autoResume() && typeof id === "string" && typeof turn === "string") {
+              Promise.resolve(vscode.commands.executeCommand("codexAccountHelper.captureStarted", id, turn, Date.now()))
+                .catch(() => console.warn("AI账号助手未能记录刚启动的原任务。"));
+            }
           }
         },
         onResult(response) {
@@ -265,6 +270,15 @@ exports.install = (provider, vscode, context, verifyProvider = false) => {
       freshThreads.clear();
       throw new Error("官方交接连接已变化，未提交新请求。");
     }
+    return connection;
+  }
+  function watchTurns() {
+    if (!autoResume() || contextProvider) return;
+    try { ensureContextProvider(); }
+    catch { /* 官方连接可能还在初始化；窗口检查时会再次接入。 */ }
+  }
+  function contextRequest(method, params, freshSettings) {
+    const connection = ensureContextProvider();
     const requestId = require("node:crypto").randomUUID();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -429,6 +443,7 @@ exports.install = (provider, vscode, context, verifyProvider = false) => {
         } catch {throw new Error("官方 Codex 登录刷新暂未完成，请检查现有网络和登录状态。");}
       }
       if (request?.action === "usage") {
+        watchTurns();
         return {
           version: 2,
           inUse:
@@ -499,6 +514,7 @@ exports.install = (provider, vscode, context, verifyProvider = false) => {
       throw new Error("本机页面适配请求无效。");
     }),
   );
+  watchTurns();
   context.subscriptions.push({
     dispose() {
       disposed = true;

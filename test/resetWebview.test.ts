@@ -14,9 +14,9 @@ afterEach(async () => { for (const window of windows.splice(0)) { await window.h
 async function setup() {
   const window = new Window(); windows.push(window);
   const messages: Record<string, unknown>[] = [];
-  const ids = ['notice', 'count', 'queue-path', 'current-email', 'current-plan', 'current-order', 'current-quota', 'updated', 'accounts', 'antigravity-accounts'];
+  const ids = ['notice', 'count', 'queue-path', 'current-email', 'current-plan', 'current-subscription', 'current-order', 'current-quota', 'updated', 'accounts', 'antigravity-accounts'];
   const settings = ['autoSwitchEnabled', 'autoResumeEnabled', 'hourlyThreshold', 'weeklyThreshold', 'refreshMinutes', 'currentRefreshSeconds'];
-  window.document.body.innerHTML = ids.map(id => `<div id="${id}"></div>`).join('') + ['import', 'export', 'refresh', 'refresh-login', 'recover', 'antigravity-capture', 'antigravity-add'].map(id => `<button id="${id}"></button>`).join('') + settings.map(id => `<input id="${id}">`).join('');
+  window.document.body.innerHTML = ids.map(id => `<div id="${id}"></div>`).join('') + ['import', 'export', 'refresh', 'refresh-login', 'recover', 'antigravity-capture', 'antigravity-add', 'antigravity-refresh', 'antigravity-membership'].map(id => `<button id="${id}"></button>`).join('') + settings.map(id => `<input id="${id}">`).join('');
   Object.assign(window, { acquireVsCodeApi: () => ({ postMessage: (message: Record<string, unknown>) => messages.push(message) }) });
   window.eval(await readFile('media/panel.js', 'utf8'));
   const deliver = (accounts: Account[], activeId = 'active', message = '就绪') => window.dispatchEvent(new window.MessageEvent('message', { data: { type: 'state', accounts, activeId, settings: {}, pending: 0, message } }));
@@ -211,12 +211,38 @@ it("sends distinct Antigravity capture, add and account-specific switch actions"
   window.dispatchEvent(new window.MessageEvent("message",{data:state}));
   (window.document.getElementById("antigravity-capture") as HTMLButtonElement).click();
   (window.document.getElementById("antigravity-add") as HTMLButtonElement).click();
-  const buttons=Array.from(window.document.querySelectorAll(".antigravity-account button")) as HTMLButtonElement[];
+  const buttons=Array.from(window.document.querySelectorAll(".antigravity-switch")) as HTMLButtonElement[];
   expect(buttons[0].disabled).toBe(true);
   buttons[1].click(); buttons[1].click();
   expect(messages.filter(message => String(message.type).startsWith("antigravity_"))).toEqual([
     {type:"antigravity_capture"},{type:"antigravity_add"},{type:"antigravity_switch",id:"fixture-b"},
   ]);
+});
+
+it("shows Codex billing and Antigravity account-scoped quota snapshots", async () => {
+  const {window, messages, card} = await setup();
+  const end = Date.UTC(2099, 0, 2, 12);
+  const accounts = [account("active", undefined, {subscription: {periodEnd: end, willRenew: false, checkedAt: end}}),
+    account("other", undefined, {subscription: {periodEnd: end, unavailable: true, checkedAt: end}})];
+  const antigravity = {currentId: "current", accounts: [
+    {id: "current", email: "current@example.invalid", plan: "Pro", subscriptionDate: "2099-01-02",
+      quota: {checkedAt: end, groups: [{name: "Gemini Models", buckets: [{label: "五小时", remaining: 0, resetAt: end / 1000}]}]}},
+    {id: "backup", email: "backup@example.invalid", quotaUnavailable: true,
+      quota: {checkedAt: end, groups: [{name: "Claude and GPT models", buckets: [{label: "每周", remaining: 75}]}]}},
+  ]};
+  window.dispatchEvent(new window.MessageEvent("message", {data: {type: "state", activeId: "active", accounts, antigravity, settings: {}}}));
+  expect(window.document.getElementById("current-subscription")?.textContent).toContain("不自动续费");
+  expect(card("active").querySelector(".subscription")?.textContent).toContain("2099");
+  expect(card("other").querySelector(".subscription")?.textContent).toContain("上次查到");
+  expect(card("current").querySelector(".plan-badge")?.textContent).toBe("Pro");
+  expect(card("current").textContent).toContain("订阅到期日 2099-01-02（手填）");
+  expect(card("current").querySelector(".quota-label strong")?.textContent).toBe("0%");
+  expect(card("backup").querySelector(".quota-label strong")?.textContent).toBe("75%");
+  expect(card("backup").textContent).toContain("上次更新");
+  (card("current").querySelector(".antigravity-subscription") as HTMLButtonElement).click();
+  window.document.getElementById("antigravity-refresh")?.click();
+  expect(messages).toContainEqual({type: "antigravity_subscription", id: "current"});
+  expect(messages).toContainEqual({type: "antigravity_refresh"});
 });
 
 it("sends only an export action from the account toolbar", async () => {

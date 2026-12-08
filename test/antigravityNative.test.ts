@@ -33,6 +33,29 @@ it("only returns the identity confirmed by the native login and user status", as
   expect(await native.status()).toEqual({});
 });
 
+it("reads real-shaped plan and quota buckets including zero and an unknown reset time", async () => {
+  const native = new AntigravityNative(() => "");
+  responses["GetUserStatus"] = {userStatus: {email: "fixture@example.invalid", planStatus: {planInfo: {planName: "Pro"}}}};
+  const reset = "2099-01-07T10:00:00Z";
+  responses["RetrieveUserQuotaSummary"] = {response: {groups: [{displayName: "Gemini Models", buckets: [
+    {window: "5h", remainingFraction: 0, resetTime: reset},
+    {window: "weekly", remainingFraction: 0.75},
+    {displayName: "Extra", remainingAmount: "2"},
+    {window: "ignored", remainingFraction: 1, disabled: true},
+  ]}]}};
+  expect(await native.status(true)).toMatchObject({
+    email: "fixture@example.invalid", plan: "Pro", quota: {checkedAt: expect.any(Number), groups: [
+      {name: "Gemini Models", buckets: [
+        {label: "五小时", remaining: 0, resetAt: Date.parse(reset) / 1000},
+        {label: "每周", remaining: 75, resetAt: undefined},
+        {label: "Extra", amount: 2},
+      ]},
+    ]},
+  });
+  responses["RetrieveUserQuotaSummary"] = {error: "unavailable"};
+  expect(await native.status(true)).toEqual({email: "fixture@example.invalid", plan: "Pro", quotaUnavailable: true});
+});
+
 it("rejects unsupported or unavailable native authentication without exposing responses", async () => {
   const native = new AntigravityNative(() => "");
   responses["GetAuthStatus"] = {authResult: {hasValidAuth:"fixture-do-not-show"}};

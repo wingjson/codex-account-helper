@@ -1,11 +1,12 @@
 import { fetch, ProxyAgent, EnvHttpProxyAgent, type Dispatcher } from "undici";
 import { parseAuth, parseQuota, claims, planType } from "./accounts";
-import { record, type AuthFile, type Usage, type ResetCredits, type ResetOutcome } from "./models";
+import { record, type AuthFile, type Usage, type Subscription, type ResetCredits, type ResetOutcome } from "./models";
 import { parseResetCredits } from "./resetCredits";
 import { AuthRefreshError } from "./credentials";
 import { windowsSystemProxy } from "./systemProxy";
 
 const USAGE = "https://chatgpt.com/backend-api/wham/usage";
+const SUBSCRIPTIONS = "https://chatgpt.com/backend-api/subscriptions";
 const RESET_CREDITS = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const REFRESH = "https://auth.openai.com/oauth/token";
 const CLIENT = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -26,17 +27,47 @@ export class Provider {
       });
     })();
   }
-  /** 查询额度；输入凭据及轮换后的凭据回调；返回额度；认证/网络失败抛中文 Error。 */
+  /** 查询额度及可选订阅；输入凭据、续期保存回调和是否查询订阅；返回快照；额度失败传播，订阅失败单独标记。 */
   async quota(
     auth: AuthFile,
     onRefresh: (value: AuthFile) => Promise<void>,
+    includeSubscription = false,
   ): Promise<Usage> {
-    const response = await this.authorizedRead(auth, onRefresh, USAGE, "额度");
+    let selected = auth;
+    const response = await this.authorizedRead(auth, async updated => {
+      await onRefresh(updated);
+      selected = updated;
+    }, USAGE, "额度");
     const body = await this.json(response);
-    return {
+    const usage: Usage = {
       quota: parseQuota(body),
       planType: planType(record(body)?.["plan_type"]),
     };
+    if (includeSubscription) {
+      try {usage.subscription = await this.subscription(selected);}
+      catch {usage.subscription = {checkedAt: Date.now(), unavailable: true};}
+    }
+    return usage;
+  }
+
+  /** 按当前认证和明确账号查询官方账期；输入刚验证的凭据；返回账期信息；读取失败传播，不触发登录续期。 */
+  private async subscription(auth: AuthFile): Promise<Subscription> {
+    const url = new URL(SUBSCRIPTIONS);
+    url.searchParams.set("account_id", auth.tokens.account_id);
+    const response = await this.get(auth, url.href, "订阅");
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`官方订阅查询失败（HTTP ${response.status}）。`);
+    }
+    const row = record(await this.json(response));
+    const end = row?.["active_until"];
+    const periodEnd = typeof end === "string" ? Date.parse(end) : undefined;
+    if (!row || (periodEnd !== undefined ? !Number.isFinite(periodEnd) : end != null) ||
+      (periodEnd === undefined && typeof row["is_active"] !== "boolean")) {
+      throw new Error("官方订阅账期格式无效。");
+    }
+    const renew = row["will_renew"];
+    return {checkedAt: Date.now(), periodEnd, willRenew: typeof renew === "boolean" ? renew : undefined};
   }
   /** 只读查询账号重置卡；输入凭据与更新凭据回调；返回真实数量和明细；认证、网络和格式错误传播，不消耗卡片。 */
   async listResetCredits(auth: AuthFile, onRefresh: (value: AuthFile) => Promise<void>): Promise<ResetCredits> {
@@ -62,7 +93,7 @@ export class Provider {
   }
   /** 形成账号绑定的官方认证头；输入凭据；返回固定头字段；不抛约定异常。 */
   private headers(auth: AuthFile): Record<string, string> {
-    return { Authorization: `Bearer ${auth.tokens.access_token}`, "ChatGPT-Account-Id": auth.tokens.account_id, "User-Agent": "codex-account-helper/0.1.0" };
+    return { Authorization: `Bearer ${auth.tokens.access_token}`, "ChatGPT-Account-Id": auth.tokens.account_id, Accept: "application/json", "User-Agent": "codex-account-helper/0.1.0" };
   }
   /** 为只读 GET 准备有效认证并至多在 401 后刷新重读一次；输入凭据、持久化回调、官方 URL 和展示名称；返回成功响应；认证或网络错误传播。 */
   private async authorizedRead(auth: AuthFile, onRefresh: (value: AuthFile) => Promise<void>, url: string, label: string): Promise<Awaited<ReturnType<typeof fetch>>> {

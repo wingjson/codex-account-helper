@@ -18,6 +18,7 @@ export interface Account {
   /** 官方套餐类型，来自最近额度查询或导入身份声明；缺失表示待识别。 */ planType?: string;
   /** 是否参与自动轮换。 */ enabled: boolean;
   /** 已知额度；不存在表示未查询成功。 */ quota?: Quota;
+  /** 官方订阅查询的最近快照；缺失表示尚未查询。 */ subscription?: Subscription;
   /** 面向用户的错误，不含原始服务响应。 */ error?: string;
   /** 某一凭据版本的不可恢复刷新失败；版本为 SHA-256，不含令牌；凭据变化后清除，阻止定时器重复使用已失效的刷新令牌。 */ authRefreshFailure?: {
     /** 失败时完整令牌集合的 SHA-256 版本，仅用于比较同一代凭据。 */ version: string;
@@ -65,10 +66,18 @@ export interface Quota {
   /** 周重置 Unix 秒。 */ weeklyReset?: number;
   /** 成功查询本地时间，毫秒。 */ checkedAt: number;
 }
+/** 本期订阅信息，账期和额度重置是独立数据。 */
+export interface Subscription {
+  /** 官方本期结束时间，Unix 毫秒；接口没给日期时缺失。 */ periodEnd?: number;
+  /** 官方确认本期结束后是否自动续费；缺失表示未知。 */ willRenew?: boolean;
+  /** 最近一次订阅查询时间，Unix 毫秒。 */ checkedAt: number;
+  /** 本次查询失败；仍可保留上次确认的日期供参考。 */ unavailable?: true;
+}
 /** 一次官方额度查询结果；套餐信息与窗口数据分别处理。 */
 export interface Usage {
   /** 此次查询识别的真实额度窗口。 */ quota: Quota;
   /** 官方返回的套餐类型；接口缺失时由调用方使用身份声明。 */ planType?: string;
+  /** 本轮订阅查询结果；未安排查询时缺失。 */ subscription?: Subscription;
 }
 export interface SessionState {
   /** 官方数据库中核对的日志路径，供自动交接读取；不传入账号面板。 */ rolloutPath?: string;
@@ -92,6 +101,7 @@ export interface RecoveryRecord {
   /** 原始官方会话标识。 */ id: string;
   /** 保存该会话的 VS Code 工作区键。 */ workspace: string;
   /** 捕获时最后已知轮次。 */ turnId?: string;
+  /** 观察原轮次的 Unix 毫秒，较早发起的查询不能覆盖较新的观察。 */ observedAt?: number;
   /** 发送前持久化 sending，防止不确定结果自动重发。 */ phase:
     "pending" | "sending" | "confirmed";
   /** 已确认的继续轮次标识。 */ acceptedTurnId?: string;

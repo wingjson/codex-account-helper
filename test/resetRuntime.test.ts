@@ -26,10 +26,12 @@ async function setup(){
  return {runtime,context,a,b};
 }
 describe('manual account-bound reset cards',()=>{
- it('reads cards for every account including disabled accounts without using a card',async()=>{
+ it('refreshes usage and cards for every account including disabled accounts without using a card',async()=>{
   const {runtime}=await setup();await runtime.refreshAll();
   expect(ports.list.mock.calls.map(([auth])=>(auth as AuthFile).tokens.account_id).sort()).toEqual(['account-a','account-b']);
-  expect(ports.quota).toHaveBeenCalledTimes(1);expect(ports.consume).not.toHaveBeenCalled();
+  expect(ports.quota.mock.calls.map(([auth, , billing])=>[(auth as AuthFile).tokens.account_id,billing]))
+    .toEqual([['account-a',true],['account-b',true]]);
+  expect(ports.consume).not.toHaveBeenCalled();
   expect((await runtime.store.state()).accounts.map(x=>x.resetCredits?.availableCount)).toEqual([1,1]);
  });
  it('does not consume or create an attempt when the native confirmation is cancelled',async()=>{
@@ -52,7 +54,7 @@ describe('manual account-bound reset cards',()=>{
   await runtime.store.update(state=>({...state,accounts:state.accounts.map(account=>account.id===b.account.id?{...account,quota:{weekly:25,checkedAt:1}}:account)}));
   await runtime.useReset(b.account.id,'card-1');
   expect(ports.consume).toHaveBeenCalledTimes(1);
-  expect(ports.quota).toHaveBeenCalledWith(expect.objectContaining({tokens:expect.objectContaining({account_id:'account-b'})}),expect.any(Function));
+  expect(ports.quota).toHaveBeenCalledWith(expect.objectContaining({tokens:expect.objectContaining({account_id:'account-b'})}),expect.any(Function),true);
   const account=(await runtime.store.state()).accounts.find(value=>value.id===b.account.id)!;
   expect(account.quota?.weekly).toBe(100);expect(account.resetCredits?.availableCount).toBe(1);
   expect(account.resetAttempts?.at(-1)).toMatchObject({state:'finished',outcome:'nothing_to_reset'});

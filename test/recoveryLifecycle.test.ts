@@ -30,12 +30,41 @@ afterEach(async () => { await rm(directory, {recursive: true, force: true}); });
 it("captures, pauses twice safely, and resumes exactly once after reload", async () => {
   await recovery.prepareReload();
   await recovery.prepareReload();
-  expect(saved).toEqual([{id: "source", workspace: "window", turnId: "old-turn", phase: "pending", pausedByHelper: true}]);
+  expect(saved).toEqual([{id: "source", workspace: "window", turnId: "old-turn", phase: "pending",
+    observedAt: expect.any(Number), pausedByHelper: true}]);
   expect(ports.pause).toHaveBeenCalledTimes(1);
   expect(await recovery.restore()).toBe(1);
   expect(await recovery.restore()).toBe(0);
   expect(ports.resume).toHaveBeenCalledTimes(1);
   expect(saved).toEqual([]);
+});
+
+it("remembers an instant ordinary reload without waiting for periodic capture", async () => {
+  await recovery.captureStarted("source", "old-turn", Date.now());
+  expect(ports.discover).not.toHaveBeenCalled();
+  expect(await recovery.retryable()).toBe(true);
+  state = {...state, running: false, outcome: "interrupted"};
+  expect(await recovery.restore()).toBe(1);
+  expect(await recovery.restore()).toBe(0);
+  expect(ports.resume).toHaveBeenCalledTimes(1);
+  expect(ports.pause).not.toHaveBeenCalled();
+});
+
+it("keeps the new checkpoint when an older poll returns late", async () => {
+  let deliver!: (result: SessionState) => void;
+  let reading!: () => void;
+  const started = new Promise<void>(ready => {reading = ready;});
+  ports.state.mockImplementationOnce(async () => {
+    reading();
+    return new Promise(resolve => {deliver = resolve;});
+  });
+  const observedAt = Date.now() + 1;
+  const poll = recovery.capture();
+  await started;
+  await recovery.captureStarted("source", "new-turn", observedAt);
+  deliver({running: false, outcome: "completed", turnId: "old-turn"});
+  await poll;
+  expect(saved).toEqual([{id: "source", workspace: "window", turnId: "new-turn", observedAt, phase: "pending"}]);
 });
 
 it("uses every saved dialog even when background discovery only saw one of the three", async () => {

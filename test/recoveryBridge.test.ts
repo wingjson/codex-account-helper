@@ -8,10 +8,13 @@ let threadStatus: string | undefined;
 let requests: {method: string; params: Record<string, unknown>}[];
 let holds: number, resumedQueue: boolean;
 let notify: (event: object) => void;
+const captured = vi.fn();
+let autoResume: boolean;
 beforeEach(() => {
   running = true; turnId = "old-turn"; turnStatus = "inProgress"; visible = true; goalStatus = "active"; requests = [];
   threadStatus = undefined;
   holds = 0; resumedQueue = false;
+  autoResume = true; captured.mockClear();
   let onResult: (response: object) => void;
   const view = {};
   const provider = {
@@ -41,10 +44,25 @@ beforeEach(() => {
       },
     },
   };
-  bridge.install(provider, {commands: {registerCommand: (_: string, fn: typeof handle) => {handle = fn; return {dispose() {}};}}}, {subscriptions: []});
+  bridge.install(provider, {
+    workspace: {getConfiguration: () => ({get: () => autoResume})},
+    commands: {
+      registerCommand: (_: string, fn: typeof handle) => {handle = fn; return {dispose() {}};},
+      executeCommand: captured,
+    },
+  }, {subscriptions: []});
 });
 
 const request = (action: string, extra: Record<string, unknown> = {}) => handle({action, id, expectedTurnId: "old-turn", rolloutPath: file, ...extra});
+
+it("observes the first native start before asking the server for status", () => {
+  notify({method: "turn/started", params: {threadId: id, turn: {id: turnId}}});
+  expect(captured).toHaveBeenCalledExactlyOnceWith("codexAccountHelper.captureStarted", id, turnId, expect.any(Number));
+  expect(requests).toEqual([]);
+  autoResume = false;
+  notify({method: "turn/started", params: {threadId: id, turn: {id: "disabled"}}});
+  expect(captured).toHaveBeenCalledOnce();
+});
 
 it("recognizes the failed turn on a loaded systemError thread and resumes it once", async () => {
   threadStatus = "systemError";

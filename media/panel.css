@@ -250,7 +250,7 @@ section {
   color: var(--muted);
   white-space: nowrap;
 }
-#accounts {
+.account-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
@@ -594,7 +594,7 @@ footer {
   main {
     padding: 22px 18px;
   }
-  #accounts,
+  .account-grid,
   .settings {
     grid-template-columns: 1fr;
   }
@@ -697,4 +697,14 @@ footer {
 @media(max-width:760px) { .team-role-grid { grid-template-columns:minmax(0,1fr); } .team-intro h2 { font-size:20px; } .team-planner>.local-badge { display:none; } }
 @media(max-width:480px) { .team-project-bar { flex-wrap:wrap; } .team-project-bar label { flex-basis:100%; } .team-save-bar { flex-direction:column; align-items:stretch; } .team-limits { gap:6px; } .team-limits label { font-size:11px !important; } .team-intro,.team-role { padding:17px; } .team-task-head { flex-direction:column; } }
 
-.antigravity-account{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 0;border-bottom:1px solid var(--line)}.antigravity-account strong{overflow-wrap:anywhere}.antigravity-account small{display:block;color:var(--muted);margin-top:4px}.antigravity-account button{flex-shrink:0}
+.grid-note { grid-column: 1 / -1; }
+.subscription {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+.subscription:empty { display: none; }
+.model-quotas { margin: 14px 0; }
+.quota-group + .quota-group { margin-top: 14px; }
+.quota-group h4 { margin: 0; font-size: 12px; font-weight: 600; }
+.quota-group .quotas { margin: 6px 0 0; gap: 12px; }

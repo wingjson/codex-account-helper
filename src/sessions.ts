@@ -218,12 +218,14 @@ export async function readSessionState(id: string, readRunning?: (home: string, 
     typeof goal?.["status"] === "string" ? goal["status"] : undefined;
   let outcome = state.outcome;
   if (current) {
+    // 重载后官方会把失去执行进程的轮次标为 interrupted。原日志中同一轮仍未结束才视为中断。
+    const lostRunningTurn = state.outcome === "active" && state.turnId === current.turnId && !current.running;
     if (!state.turnId) {
       state.quotaLimited = false; state.quotaLimitedAt = undefined;
     }
     state.turnId = current.turnId;
     outcome = current.turnStatus === "completed" ? "completed" : current.turnStatus === "failed" ? "interrupted" :
-      current.turnStatus === "interrupted" ? (state.quotaLimited ? "interrupted" : "stopped") : "active";
+      current.turnStatus === "interrupted" ? (state.quotaLimited || lostRunningTurn ? "interrupted" : "stopped") : "active";
   }
   if (
     goalStatus &&

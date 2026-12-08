@@ -46,6 +46,15 @@ export async function activate(
       ),
     );
   };
+  context.subscriptions.push(vscode.commands.registerCommand("codexAccountHelper.captureStarted", async (
+    id: unknown, turnId: unknown, observedAt: unknown,
+  ) => {
+    if (typeof id !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id) ||
+      typeof turnId !== "string" || !turnId.trim() || turnId.length > 256 ||
+      typeof observedAt !== "number" || !Number.isSafeInteger(observedAt) || observedAt <= 0 || observedAt > Date.now() + 60000) {return;}
+    try {await runtime?.observeStartedTurn(id, turnId, observedAt);}
+    catch {log.warn("新任务的本窗口恢复记录未能立即保存，将继续定时检查。");}
+  }));
   command("open", () => panel.show());
   command("history", async () => {
     const choices = (await recentSessions()).map(({ id, title }) => ({ id, label: title }));

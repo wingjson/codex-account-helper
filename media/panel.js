@@ -21,22 +21,22 @@ const element = (tag, className, text) => {
   if (text !== undefined) el.textContent = text;
   return el;
 };
-function quotaItem(label, value, reset) {
+function quotaItem(label, value, reset, amount) {
   const item = element("div", "quota");
   const line = element("div", "quota-label");
   line.append(
     element("span", "", label),
-    element("strong", "", percentage(value)),
+    element("strong", "", amount === undefined ? percentage(value) : `${amount} 次`),
   );
   item.append(line);
-  const bar = element(
-    "progress",
-    value !== undefined && value <= 5 ? "low" : "",
-  );
-  bar.max = 100;
-  bar.value = value ?? 0;
-  bar.setAttribute("aria-label", `${label}剩余${percentage(value)}`);
-  item.append(bar, element("small", "", `重置 ${time(reset)}`));
+  if (amount === undefined) {
+    const bar = element("progress", value !== undefined && value <= 5 ? "low" : "");
+    bar.max = 100;
+    bar.value = value ?? 0;
+    bar.setAttribute("aria-label", `${label}剩余${percentage(value)}`);
+    item.append(bar);
+  }
+  item.append(element("small", "", `重置 ${time(reset)}`));
   return item;
 }
 /** 将毫秒时间格式化为完整北京时间（UTC+8）；缺失或无效值返回 undefined。 */
@@ -48,6 +48,18 @@ function resetTime(value) {
     year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Shanghai",
   })}（北京时间）`;
 }
+/** 显示 Codex 的当前订阅周期和续费状态，保留查询失败前的日期。 */
+function subscriptionLine(account) {
+  const subscription = account.subscription;
+  const end = resetTime(subscription?.periodEnd);
+  if (!end) {
+    const status = !subscription ? "尚未查询" : subscription.unavailable ? "查询失败" : "官方未提供";
+    return `订阅到期日 · ${status}`;
+  }
+  const renewal = subscription.willRenew === true ? " · 自动续费" : subscription.willRenew === false ? " · 不自动续费" : "";
+  return `${subscription.unavailable ? "上次查到的到期日" : "本期到期"} ${end}${renewal}`;
+}
+
 /** 展示官方到期秒数，null 表示明确无到期日；缺失或无效值保持未知。 */
 function resetExpiry(value) {
   if (value === null) return "无到期日";
@@ -145,32 +157,71 @@ function resetCards(account) {
   return section;
 }
 /** 只展示已保存的 Google 账号，所有登录操作由宿主执行。 */
+/** 生成两个账号列表共用的邮箱、套餐和状态区域。 */
+function accountIdentity(account, index, current, plan, status, pro = false) {
+  const identity = element("div", "account-identity");
+  const title = element("div", "identity-text");
+  title.append(
+    element("h3", "", account.email),
+    element("span", `plan-badge${pro ? " pro" : ""}`, plan ?? "套餐待识别"),
+    element("span", `account-state${current ? " active" : ""}`, status),
+  );
+  identity.append(element("span", "sequence", String(index + 1)), title);
+  return identity;
+}
+
+/** 用相同的卡片和额度条呈现 Antigravity 账户，显示本次或上次查询的时间。 */
 function renderAntigravity(view) {
   const container = byId("antigravity-accounts");
   container.replaceChildren();
   const accounts = view?.accounts ?? [];
   byId("antigravity-add").disabled = !!view?.pendingId;
-  if (!accounts.length) container.append(element("p", "hint", "先保存当前已登录的账号，再添加另一个 Google 账号。"));
-  if (view?.pendingId) container.append(element("p", "hint", "切换待重载确认，可在重载后读取当前登录检查。"));
-  for (const account of accounts) {
-    const item = element("article", "antigravity-account");
-    const identity = element("div");
-    identity.append(element("strong", "", account.email));
-    const current = account.id === view?.currentId;
-    if (current) identity.append(element("small", "", "本窗口已确认"));
-    item.append(identity);
-    const button = element("button", "secondary", current ? "当前账号" : "切换账号");
-    button.disabled = current || !!view?.pendingId;
-    button.onclick = () => {
-      button.disabled = true;
+  if (!accounts.length) container.append(element("p", "grid-note hint", "先保存当前已登录的账号，再添加另一个 Google 账号。"));
+  if (view?.pendingId) container.append(element("p", "grid-note hint", "切换待重载确认，可在重载后刷新当前额度。"));
+  accounts.forEach((account, index) => {
+    const current = account.id === view.currentId;
+    const card = element("article", `account antigravity-account${current ? " current" : ""}`);
+    const head = element("div", "account-head");
+    head.append(accountIdentity(account, index, current, account.plan,
+      current ? "正在使用" : account.id === view.pendingId ? "切换待确认" : "备用账号", /\bpro\b/i.test(account.plan ?? "")));
+    card.append(head);
+    card.append(element("p", "subscription", account.subscriptionDate
+      ? `订阅到期日 ${account.subscriptionDate}（手填）`
+      : "订阅到期日 · 待填写"));
+    const quota = account.quota;
+    const groups = element("div", "model-quotas");
+    for (const group of quota?.groups ?? []) {
+      const section = element("section", "quota-group");
+      const quotas = element("div", "quotas");
+      for (const bucket of group.buckets) {
+        quotas.append(quotaItem(bucket.label, bucket.remaining, bucket.resetAt, bucket.amount));
+      }
+      section.append(element("h4", "", group.name), quotas);
+      groups.append(section);
+    }
+    if (quota) card.append(groups);
+    const checked = resetTime(quota?.checkedAt);
+    const quotaStatus = account.quotaUnavailable ? "额度查询失败" : "";
+    const timeStatus = checked ? `${current && !quotaStatus ? "更新于" : "上次更新"} ${checked}` : "尚无额度记录";
+    card.append(element("p", quotaStatus ? "error" : "hint", [quotaStatus, timeStatus].filter(Boolean).join(" · ")));
+    const actions = element("div", "actions");
+    const editDate = element("button", "secondary antigravity-subscription", account.subscriptionDate ? "修改到期日" : "填写到期日");
+    editDate.onclick = () => send("antigravity_subscription", { id: account.id });
+    const switchAccount = element("button", `antigravity-switch ${current ? "current-button" : "secondary"}`, current ? "当前账号" : "切换账号");
+    switchAccount.disabled = current || !!view.pendingId;
+    switchAccount.onclick = () => {
+      switchAccount.disabled = true;
       send("antigravity_switch", { id: account.id });
     };
-    item.append(button);
-    container.append(item);
-  }
+    actions.append(editDate, switchAccount);
+    card.append(actions);
+    container.append(card);
+  });
 }
 byId("antigravity-capture").onclick = () => send("antigravity_capture");
 byId("antigravity-add").onclick = () => send("antigravity_add");
+byId("antigravity-refresh").onclick = () => send("antigravity_refresh");
+byId("antigravity-membership").onclick = () => send("antigravity_membership");
 for (const id of ["import", "export", "refresh", "recover"])
   byId(id).onclick = () => send(id);
 byId("refresh-login").onclick = () => send("refresh_login");
@@ -227,6 +278,7 @@ window.addEventListener("message", (event) => {
   byId("current-email").textContent = current?.email ?? "尚未导入当前账号";
   byId("current-plan").textContent = current?.planLabel ?? "套餐待识别";
   byId("current-plan").className = `plan-badge${current?.isPro ? " pro" : ""}`;
+  byId("current-subscription").textContent = current ? subscriptionLine(current) : "";
   byId("current-order").textContent = current
     ? `队列 ${currentIndex + 1} / ${state.accounts.length}`
     : "等待导入";
@@ -266,24 +318,8 @@ window.addEventListener("message", (event) => {
       `account${isCurrent ? " current" : ""}${!account.enabled ? " disabled" : ""}`,
     );
     const head = element("div", "account-head");
-    const identity = element("div", "account-identity");
-    identity.append(element("span", "sequence", String(index + 1)));
-    const title = element("div", "identity-text");
-    title.append(
-      element("h3", "", account.email),
-      element(
-        "span",
-        `plan-badge${account.isPro ? " pro" : ""}`,
-        account.planLabel ?? "套餐待识别",
-      ),
-      element(
-        "span",
-        `account-state${isCurrent ? " active" : ""}`,
-        isCurrent ? "正在使用" : account.enabled ? "参与轮换" : "已停用",
-      ),
-    );
-    identity.append(title);
-    head.append(identity);
+    head.append(accountIdentity(account, index, isCurrent, account.planLabel,
+      isCurrent ? "正在使用" : account.enabled ? "参与轮换" : "已停用", account.isPro));
     const sort = element("div", "sort");
     for (const [direction, offset, label] of [
       ["↑", -1, "上移"],
@@ -299,7 +335,7 @@ window.addEventListener("message", (event) => {
       sort.append(button);
     }
     head.append(sort);
-    card.append(head);
+    card.append(head, element("p", "subscription", subscriptionLine(account)));
     const quotas = element(
       "div",
       `quotas${account.isPro ? " single-window" : ""}`,

@@ -6,7 +6,7 @@ import { parseAuth, exhausted, chooseNext, claims } from "./accounts";
 import { Store, workspaceKey } from "./store";
 import { atomicJson, withLock } from "./coordination";
 import { Provider } from "./provider";
-import { WindowViews } from "./views";
+import { currentViews, WindowViews } from "./views";
 import { Recovery } from "./recovery";
 import { codexHome } from "./sessions";
 import type { Account, AuthFile } from "./models";
@@ -146,7 +146,7 @@ export class Runtime implements vscode.Disposable {
     let shouldRestore = false;
     if (settings().autoResume) {
       try {
-        shouldRestore = await this.views.hasPendingRestore() || await this.views.inUse();
+        shouldRestore = await this.views.hasPendingRestore() || await this.recovery.retryable() || await this.views.inUse();
       } catch (error) {
         // 启动时页面可能还未就绪。下一次定时检查会先确认窗口，再尝试恢复。
         this.recoveryPending = true;
@@ -166,8 +166,20 @@ export class Runtime implements vscode.Disposable {
     } else {
       this.initializing = false;
     }
-    void this.antigravity.confirmPending().catch(() => this.notice("Antigravity 切换尚未确认，请读取当前登录检查。"));
+    void this.antigravity.refreshSavedCurrent()
+      .catch(() => this.trace("Antigravity 启动时未能确认当前登录，请在面板刷新额度。"))
+      .finally(() => this.changed.fire());
     this.changed.fire();
+  }
+  /** 确认开始事件属于当前窗口并保存轮次与位置；输入会话、轮次及 Unix 毫秒；无返回；桥接或文件错误传播。 */
+  async observeStartedTurn(id: string, turnId: string, observedAt: number): Promise<void> {
+    if (this.disposed || !settings().autoResume) {return;}
+    const observed = await currentViews(true);
+    if (!observed.some(view => view.id === id) || this.disposed) {return;}
+    await Promise.all([
+      this.recovery.captureStarted(id, turnId, observedAt),
+      this.switching || this.reloading ? undefined : this.views.capture(false, false, observed),
+    ]);
   }
   /** 展示状态；输入中文文本；无返回；不抛约定异常。 */
   notice(text: string): void {
@@ -266,8 +278,8 @@ export class Runtime implements vscode.Disposable {
       this.exporting = false;
     }
   }
-  /** 刷新单账号额度并安全保存轮换凭据；输入账号元数据；无返回；失败转为账号错误，绝不伪造额度。 */
-  private async refreshOne(account: Account): Promise<void> {
+  /** 刷新单账号额度及到期的订阅快照；输入账号和是否强制查询订阅；返回 void；额度失败转为账号错误。 */
+  private async refreshOne(account: Account, refreshSubscription = false): Promise<void> {
     try {
       await withLock(
         this.store.directory,
@@ -275,10 +287,12 @@ export class Runtime implements vscode.Disposable {
         async () => {
           const auth = await this.credentials.load(account.id);
           let credentialPlan = parseAuth(auth).account.planType;
+          const checkSubscription = refreshSubscription || !account.subscription ||
+            Date.now() - account.subscription.checkedAt >= (account.subscription.unavailable ? 10 * 60 * 1000 : 6 * 60 * 60 * 1000);
           const usage = await this.provider.quota(auth, async (updated) => {
             credentialPlan = parseAuth(updated).account.planType;
             await this.acceptRefreshedAuth(account.id, updated);
-          });
+          }, checkSubscription);
           await this.store.update((state) => ({
             ...state,
             accounts: state.accounts.map((item) =>
@@ -286,6 +300,9 @@ export class Runtime implements vscode.Disposable {
                 ? {
                     ...item,
                     quota: usage.quota,
+                    subscription: usage.subscription?.unavailable
+                      ? { ...item.subscription, ...usage.subscription }
+                      : usage.subscription ?? item.subscription,
                     planType: usage.planType ?? credentialPlan ?? item.planType,
                     error: undefined,
                   }
@@ -404,8 +421,8 @@ export class Runtime implements vscode.Disposable {
       const active = await this.activeId();
       const accounts = [...(await this.store.state()).accounts].sort((a, b) => Number(b.id === active) - Number(a.id === active));
       for (const account of accounts) {
-        if (account.enabled) {
-          await this.refreshOne(account);
+        if (account.enabled || includeResetCredits) {
+          await this.refreshOne(account, includeResetCredits);
           if (account.id === active) {this.lastCurrent = Date.now();}
         }
         if (includeResetCredits) {await this.resetCards.refresh(account.id);}

@@ -46,8 +46,22 @@ export class Recovery {
     }
     return this.captureWork;
   }
+  /** 立即记录本窗口已确认的新轮次；输入会话、轮次及原生事件的毫秒时间；无返回；文件错误传播。 */
+  async captureStarted(id: string, turnId: string, observedAt: number): Promise<void> {
+    await withLock(this.store.directory, `resume-${id}`, () =>
+      withLock(this.store.directory, `recovery-${this.workspace}`, async () => {
+        const saved = await this.store.recovery(this.workspace);
+        const previous = saved.find(item => item.id === id);
+        if (previous && (previous.turnId === turnId || (previous.observedAt ?? 0) > observedAt)) {return;}
+        await this.store.saveRecovery(this.workspace, [
+          ...saved.filter(item => item.id !== id),
+          {id, workspace: this.workspace, turnId, observedAt, phase: "pending"},
+        ]);
+      }));
+  }
   /** 执行单轮有界采集，隔离不可读旧日志；无输入；返回最新可信额度错误时间或 undefined；全局索引/落盘失败传播。 */
   private async captureOnce(requiredIds?: readonly string[]): Promise<number | undefined> {
+    const observedAt = Date.now();
     let quotaLimitedAt: number | undefined;
     try {
       const ids = requiredIds ?? await discoverSessionIds();
@@ -74,6 +88,7 @@ export class Recovery {
             const previous = merged.get(id);
             if (
               this.restoringIds.has(id) ||
+              (previous?.observedAt ?? 0) > observedAt ||
               previous?.phase === "sending" && (!previous.turnId || !state.turnId || previous.turnId === state.turnId)
             ) {
               continue;
@@ -97,6 +112,7 @@ export class Recovery {
                 id,
                 workspace: this.workspace,
                 turnId: state.turnId,
+                observedAt,
                 phase: "pending",
               });
             } else if (

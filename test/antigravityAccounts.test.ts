@@ -3,9 +3,10 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as vscode from "vscode";
-vi.mock("vscode", () => ({}));
+const ports = vi.hoisted(() => ({input: vi.fn()}));
+vi.mock("vscode", () => ({window: {showInputBox: ports.input}}));
 import { AntigravityAccounts, antigravityIdentity } from "../src/antigravityAccounts";
-import type { AntigravityPort } from "../src/antigravityNative";
+import type { AntigravityPort, AntigravityStatus } from "../src/antigravityNative";
 
 let directory = "";
 const rawProfile = (email: string, generation = 0) => JSON.stringify({
@@ -23,7 +24,7 @@ function setup() {
   let raw: string | null = a;
   const native = {
     read: vi.fn(async () => raw),
-    status: vi.fn(async () => raw ? {email: antigravityIdentity(raw).email} : {}),
+    status: vi.fn(async (): Promise<AntigravityStatus> => raw ? {email: antigravityIdentity(raw).email} : {}),
     exchange: vi.fn(async (expected: string | null, profile: string) => {if (raw !== expected) {throw new Error("fixture concurrent refresh");} raw = profile;}),
     assertIdle: vi.fn(async () => {}),
     signOut: vi.fn(async () => {raw = null;}),
@@ -44,6 +45,32 @@ it("saves independent accounts without putting credentials in the public state",
   expect(secrets.size).toBe(2);
   expect(JSON.stringify(view)).not.toMatch(/fixture-access|fixture-refresh|writer_id|token/);
   expect(await readFile(join(directory, "antigravity-accounts.json"), "utf8")).not.toContain("fixture-refresh");
+});
+
+it("keeps each account's cached quota and manual date through a native read failure", async () => {
+  const {manager, native, set, createWindow} = setup();
+  const quota = {groups: [{name: "Gemini Models", buckets: [{label: "每周", remaining: 42}]}], checkedAt: Date.now()};
+  native.status.mockResolvedValueOnce({email: "one@example.invalid", plan: "Pro", quota});
+  await manager.refresh();
+  const id = antigravityIdentity(a).id;
+  ports.input.mockResolvedValueOnce("2099-02-01");
+  await manager.editSubscriptionDate(id);
+  set(b);
+  await manager.refresh();
+  set(a);
+  const restored = createWindow();
+  native.status.mockResolvedValueOnce({email: "one@example.invalid", quotaUnavailable: true});
+  await restored.refreshSavedCurrent();
+  const view = await restored.view();
+  expect(view.currentId).toBe(id);
+  expect(view.accounts[0]).toMatchObject({id, plan: "Pro", quota, quotaUnavailable: true, subscriptionDate: "2099-02-01"});
+  expect(view.accounts[1]).not.toHaveProperty("quota");
+  expect(view.accounts[1]).not.toHaveProperty("subscriptionDate");
+  ports.input.mockResolvedValueOnce("2099-02-31");
+  await expect(restored.editSubscriptionDate(id)).rejects.toThrow("格式无效");
+  ports.input.mockResolvedValueOnce("");
+  await restored.editSubscriptionDate(id);
+  expect((await restored.view()).accounts[0]).not.toHaveProperty("subscriptionDate");
 });
 
 it("refreshing an existing account updates its snapshot without adding a duplicate", async () => {
@@ -90,7 +117,7 @@ it("switching captures rotated outgoing credentials and waits for native confirm
   expect(native.reload).toHaveBeenCalledOnce();
   expect((await manager.view()).pendingId).toBe(id);
   expect((await manager.view()).currentId).toBeUndefined();
-  const restored = createWindow(); await restored.confirmPending();
+  const restored = createWindow(); await restored.refreshSavedCurrent();
   expect((await restored.view()).pendingId).toBeUndefined();
   expect((await restored.view()).currentId).toBe(id);
 });
@@ -102,7 +129,7 @@ it("keeps a pending request if window reload fails so the next window can confir
   await expect(manager.switchAccount(antigravityIdentity(b).id)).rejects.toThrow("手动重新加载");
   expect(get()).toBe(b);
   expect((await manager.view()).pendingId).toBe(antigravityIdentity(b).id);
-  const restored = createWindow(); await restored.confirmPending();
+  const restored = createWindow(); await restored.refreshSavedCurrent();
   expect((await restored.view()).currentId).toBe(antigravityIdentity(b).id);
 });
 
@@ -184,6 +211,6 @@ it('retains confirmation state when native write succeeds but its acknowledgemen
  await expect(manager.switchAccount(antigravityIdentity(b).id)).rejects.toThrow('目标登录已写入');
  expect((await manager.view()).pendingId).toBe(antigravityIdentity(b).id);
  expect((await manager.view()).currentId).toBeUndefined();
- const restored=createWindow();await restored.confirmPending();
+ const restored=createWindow();await restored.refreshSavedCurrent();
  expect((await restored.view()).currentId).toBe(antigravityIdentity(b).id);
 });

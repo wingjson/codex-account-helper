@@ -2,7 +2,7 @@
   "name": "codex-account-helper",
   "displayName": "AI账号助手",
   "description": "AI account assistant with configurable coordination, execution, reviews and account recovery for VS Code.",
-  "version": "1.5.9-pre.69",
+  "version": "1.5.9-pre.70",
   "publisher": "local-tools",
   "license": "MIT",
   "engines": {
@@ -13,7 +13,8 @@
     "Other"
   ],
   "activationEvents": [
-    "onStartupFinished"
+    "onStartupFinished",
+    "onCommand:codexAccountHelper.captureStarted"
   ],
   "main": "./out/extension.js",
   "extensionDependencies": [

@@ -10,16 +10,67 @@ interface Endpoint {
   /** 官方 activate() 返回的本机 CSRF 凭据。 */ csrf: string;
 }
 
+/** 一个模型组返回的单个额度窗口。 */
+export interface AntigravityBucket {
+  /** 官方窗口标签，五小时及每周映射为中文。 */ label: string;
+  /** 剩余百分比，范围 0–100；额度以次数计时缺失。 */ remaining?: number;
+  /** 官方给出的剩余次数，按比例计时缺失。 */ amount?: number;
+  /** 该窗口的重置 Unix 秒；未知时缺失。 */ resetAt?: number;
+}
+
+/** 当前账号最后一次从官方取得的模型组额度。 */
+export interface AntigravityQuota {
+  /** 官方模型组及各自额度窗口。 */ groups: {name: string; buckets: AntigravityBucket[]}[];
+  /** 成功读取额度的 Unix 毫秒。 */ checkedAt: number;
+}
+
+/** 从官方本机 RPC 的响应中提取额度展示字段，保留官方返回的 0 和缺失重置时间。 */
+export function parseAntigravityQuota(value: unknown): AntigravityQuota {
+  const groups = record(record(value)?.["response"])?.["groups"];
+  if (!Array.isArray(groups)) {throw new Error("Antigravity 未返回模型额度。");}
+  const result: AntigravityQuota["groups"] = [];
+  for (const group of groups as unknown[]) {
+    const row = record(group);
+    const name = row?.["displayName"], buckets = row?.["buckets"];
+    if (typeof name !== "string" || !name.trim() || !Array.isArray(buckets)) {continue;}
+    const windows: AntigravityBucket[] = [];
+    for (const bucket of buckets as unknown[]) {
+      const item = record(bucket);
+      if (!item || item["disabled"] === true) {continue;}
+      const fraction = item["remainingFraction"], amount = item["remainingAmount"];
+      const remaining = typeof fraction === "number" && Number.isFinite(fraction) && fraction >= 0 && fraction <= 1
+        ? fraction * 100 : undefined;
+      const rawCount = typeof amount === "string" && /^\d+$/.test(amount) ? Number(amount) : amount;
+      const count = typeof rawCount === "number" && Number.isSafeInteger(rawCount) && rawCount >= 0 ? rawCount : undefined;
+      if (remaining === undefined && count === undefined) {continue;}
+      const window = item["window"], title = item["displayName"], reset = item["resetTime"];
+      const resetAt = typeof reset === "string" ? Date.parse(reset) : NaN;
+      windows.push({
+        label: window === "5h" ? "五小时" : window === "weekly" ? "每周"
+          : typeof title === "string" && title.trim() ? title.slice(0, 100) : "剩余额度",
+        remaining, amount: remaining === undefined ? count : undefined,
+        resetAt: Number.isFinite(resetAt) ? resetAt / 1000 : undefined,
+      });
+    }
+    if (windows.length) {result.push({name: name.slice(0, 100), buckets: windows});}
+  }
+  if (!result.length) {throw new Error("Antigravity 未返回可用的额度窗口。");}
+  return {groups: result, checkedAt: Date.now()};
+}
+
 /** Antigravity 当前原生登录状态，只包含展示数据。 */
 export interface AntigravityStatus {
   /** 官方已确认的个人账号邮箱；未登录时缺失。 */ email?: string;
+  /** 官方套餐名；账号状态未提供时缺失。 */ plan?: string;
+  /** 本次取得的模型组额度；未查询或失败时缺失。 */ quota?: AntigravityQuota;
+  /** 查询额度失败；已确认的登录身份仍然可用。 */ quotaUnavailable?: true;
 }
 
 /** 本机原生接口，便于隔离测试账号操作。 */
 export interface AntigravityPort {
   /** 读取专属安全存储原文；返回 JSON 或不存在时 null；权限错误传播。 */ read(): Promise<string | null>;
   /** 条件替换原生凭据；expected 为刚读到的原文或 null；无返回；并发变化和写入失败抛 Error。 */ exchange(expected: string | null, value: string): Promise<void>;
-  /** 查询官方已确认的登录；无输入；返回邮箱或未登录；协议/认证错误传播。 */ status(): Promise<AntigravityStatus>;
+  /** 查询当前身份及可选额度；includeQuota 默认 false；返回状态；身份读取错误传播。 */ status(includeQuota?: boolean): Promise<AntigravityStatus>;
   /** 核对本窗口任务和其它 AGY 进程；无输入；返回 void；有运行任务或未知状态时抛 Error。 */ assertIdle(): Promise<void>;
   /** 打开官方登录入口；无输入/返回；官方命令失败传播。 */ signIn(): Promise<void>;
   /** 调用官方退出命令；无输入/返回；官方命令失败传播。 */ signOut(): Promise<void>;
@@ -46,7 +97,7 @@ export class AntigravityNative implements AntigravityPort {
   }
 
   /** 调用已核对的只读原生 RPC；输入端点与固定方法；返回 JSON 对象；超时/协议错误抛脱敏 Error。 */
-  private rpc(endpoint: Endpoint, method: "GetAuthStatus" | "GetUserStatus" | "GetAllCascadeTrajectories"): Promise<Record<string, unknown>> {
+  private rpc(endpoint: Endpoint, method: "GetAuthStatus" | "GetUserStatus" | "GetAllCascadeTrajectories" | "RetrieveUserQuotaSummary"): Promise<Record<string, unknown>> {
     return new Promise((resolve, reject) => {
       const fail = (): void => reject(new Error("无法读取 Antigravity 原生状态，请检查其侧栏并重试。"));
       const req = request({
@@ -115,8 +166,8 @@ export class AntigravityNative implements AntigravityPort {
   async exchange(expected: string | null, value: string): Promise<void> {
     await this.keyring({ action: "write", expected, profile: value });
   }
-  /** 只读确认当前原生账号；无输入；返回邮箱或未登录；未知响应和网络错误传播。 */
-  async status(): Promise<AntigravityStatus> {
+  /** 只读确认当前登录；可选查询官方额度；返回身份和套餐，额度失败单独标记；身份错误传播。 */
+  async status(includeQuota = false): Promise<AntigravityStatus> {
     const endpoint = await this.endpoint();
     const reply = await this.rpc(endpoint, "GetAuthStatus");
     const value = reply["authResult"];
@@ -127,9 +178,24 @@ export class AntigravityNative implements AntigravityPort {
     const valid = result["hasValidAuth"];
     if (valid === undefined || valid === false) {return {};}
     if (valid !== true) {throw new Error("Antigravity 尚未确认登录状态。");}
-    const email = record((await this.rpc(endpoint, "GetUserStatus"))["userStatus"])?.["email"];
+    const user = record((await this.rpc(endpoint, "GetUserStatus"))["userStatus"]);
+    const email = user?.["email"];
     if (typeof email !== "string" || !email.trim()) {throw new Error("Antigravity 尚未提供当前账号身份。");}
-    return { email };
+    const plan = record(record(user?.["planStatus"])?.["planInfo"])?.["planName"];
+    const status: AntigravityStatus = {email};
+    if (typeof plan === "string" && plan.trim()) {status.plan = plan.trim().slice(0, 100);}
+    if (!includeQuota) {return status;}
+    try {
+      status.quota = parseAntigravityQuota(await this.rpc(endpoint, "RetrieveUserQuotaSummary"));
+    } catch {
+      status.quotaUnavailable = true;
+      return status;
+    }
+    const latest = record((await this.rpc(endpoint, "GetUserStatus"))["userStatus"])?.["email"];
+    if (typeof latest !== "string" || latest.toLowerCase() !== email.toLowerCase()) {
+      throw new Error("Antigravity 在查询中切换了账号，请刷新后重试。");
+    }
+    return status;
   }
   /** 核对本机其它进程和当前会话状态；无输入/返回；运行中或协议变化时拒绝切号。 */
   async assertIdle(): Promise<void> {

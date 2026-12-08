@@ -65,6 +65,17 @@ async function setup() {
   return { runtime, a, b, switchAccount, tick };
 }
 
+it("remembers a native start only when that conversation is open in the same window", async () => {
+  const {runtime} = await setup();
+  const id = "11111111-1111-1111-1111-111111111111";
+  await runtime.observeStartedTurn("22222222-2222-2222-2222-222222222222", "other-turn", Date.now());
+  expect(await runtime.recovery.count()).toBe(0);
+  await runtime.observeStartedTurn(id, "new-turn", Date.now());
+  expect(await runtime.store.recovery(runtime.recovery.workspace)).toMatchObject([{id, turnId: "new-turn", phase: "pending"}]);
+  expect(await runtime.store.views(runtime.recovery.workspace)).toMatchObject({pending: false, items: [{id, surface: "editor"}]});
+  expect(Provider.prototype.quota).not.toHaveBeenCalled();
+});
+
 it("the timer immediately queries actual quota and switches after a fresh captured limit without waiting five minutes", async () => {
   const { runtime, a, b, switchAccount } = await setup();
   vi.mocked(Provider.prototype.quota).mockResolvedValue({ quota: { hourly: 0, weekly: 80, checkedAt: Date.now() } });
