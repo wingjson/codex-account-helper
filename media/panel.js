@@ -185,9 +185,6 @@ function renderAntigravity(view) {
     head.append(accountIdentity(account, index, current, account.plan,
       current ? "正在使用" : account.id === view.pendingId ? "切换待确认" : "备用账号", /\bpro\b/i.test(account.plan ?? "")));
     card.append(head);
-    card.append(element("p", "subscription", account.subscriptionDate
-      ? `订阅到期日 ${account.subscriptionDate}（手填）`
-      : "订阅到期日 · 待填写"));
     const quota = account.quota;
     const groups = element("div", "model-quotas");
     for (const group of quota?.groups ?? []) {
@@ -205,15 +202,13 @@ function renderAntigravity(view) {
     const timeStatus = checked ? `${current && !quotaStatus ? "更新于" : "上次更新"} ${checked}` : "尚无额度记录";
     card.append(element("p", quotaStatus ? "error" : "hint", [quotaStatus, timeStatus].filter(Boolean).join(" · ")));
     const actions = element("div", "actions");
-    const editDate = element("button", "secondary antigravity-subscription", account.subscriptionDate ? "修改到期日" : "填写到期日");
-    editDate.onclick = () => send("antigravity_subscription", { id: account.id });
     const switchAccount = element("button", `antigravity-switch ${current ? "current-button" : "secondary"}`, current ? "当前账号" : "切换账号");
     switchAccount.disabled = current || !!view.pendingId;
     switchAccount.onclick = () => {
       switchAccount.disabled = true;
       send("antigravity_switch", { id: account.id });
     };
-    actions.append(editDate, switchAccount);
+    actions.append(switchAccount);
     card.append(actions);
     container.append(card);
   });
@@ -221,7 +216,6 @@ function renderAntigravity(view) {
 byId("antigravity-capture").onclick = () => send("antigravity_capture");
 byId("antigravity-add").onclick = () => send("antigravity_add");
 byId("antigravity-refresh").onclick = () => send("antigravity_refresh");
-byId("antigravity-membership").onclick = () => send("antigravity_membership");
 for (const id of ["import", "export", "refresh", "recover"])
   byId(id).onclick = () => send(id);
 byId("refresh-login").onclick = () => send("refresh_login");

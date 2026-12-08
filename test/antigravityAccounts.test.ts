@@ -1,10 +1,9 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as vscode from "vscode";
-const ports = vi.hoisted(() => ({input: vi.fn()}));
-vi.mock("vscode", () => ({window: {showInputBox: ports.input}}));
+vi.mock("vscode", () => ({}));
 import { AntigravityAccounts, antigravityIdentity } from "../src/antigravityAccounts";
 import type { AntigravityPort, AntigravityStatus } from "../src/antigravityNative";
 
@@ -47,14 +46,15 @@ it("saves independent accounts without putting credentials in the public state",
   expect(await readFile(join(directory, "antigravity-accounts.json"), "utf8")).not.toContain("fixture-refresh");
 });
 
-it("keeps each account's cached quota and manual date through a native read failure", async () => {
+it("hides legacy subscription dates and keeps cached quotas through a native read failure", async () => {
   const {manager, native, set, createWindow} = setup();
   const quota = {groups: [{name: "Gemini Models", buckets: [{label: "每周", remaining: 42}]}], checkedAt: Date.now()};
   native.status.mockResolvedValueOnce({email: "one@example.invalid", plan: "Pro", quota});
   await manager.refresh();
   const id = antigravityIdentity(a).id;
-  ports.input.mockResolvedValueOnce("2099-02-01");
-  await manager.editSubscriptionDate(id);
+  const [savedAccount] = (await manager.view()).accounts;
+  const index = join(directory, "antigravity-accounts.json");
+  await writeFile(index, JSON.stringify({accounts: [{...savedAccount, subscriptionDate: "2099-02-01"}]}));
   set(b);
   await manager.refresh();
   set(a);
@@ -63,14 +63,9 @@ it("keeps each account's cached quota and manual date through a native read fail
   await restored.refreshSavedCurrent();
   const view = await restored.view();
   expect(view.currentId).toBe(id);
-  expect(view.accounts[0]).toMatchObject({id, plan: "Pro", quota, quotaUnavailable: true, subscriptionDate: "2099-02-01"});
-  expect(view.accounts[1]).not.toHaveProperty("quota");
-  expect(view.accounts[1]).not.toHaveProperty("subscriptionDate");
-  ports.input.mockResolvedValueOnce("2099-02-31");
-  await expect(restored.editSubscriptionDate(id)).rejects.toThrow("格式无效");
-  ports.input.mockResolvedValueOnce("");
-  await restored.editSubscriptionDate(id);
-  expect((await restored.view()).accounts[0]).not.toHaveProperty("subscriptionDate");
+  expect(view.accounts[0]).toMatchObject({id, plan: "Pro", quota, quotaUnavailable: true});
+  expect(view.accounts[0]).not.toHaveProperty("subscriptionDate");
+  expect(view.accounts[1]?.quota).toBeUndefined();
 });
 
 it("refreshing an existing account updates its snapshot without adding a duplicate", async () => {

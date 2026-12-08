@@ -14,7 +14,6 @@ export interface AntigravityAccount {
   /** 官方面板确认的套餐名；未查到时缺失。 */ plan?: string;
   /** 最后一次确认的额度，用于在切换前查看历史数据。 */ quota?: AntigravityQuota;
   /** 当前账号最近一次查询额度失败。 */ quotaUnavailable?: true;
-  /** 用户从 Google One 核对的到期日期，格式 YYYY-MM-DD。 */ subscriptionDate?: string;
 }
 
 /** Antigravity 的独立非敏感索引。 */
@@ -75,7 +74,11 @@ export class AntigravityAccounts {
 
   /** 读取可展示状态；无输入；返回无凭据视图；索引错误传播。 */
   async view(): Promise<AntigravityView> {
-    return { ...await this.state(), currentId: this.currentId };
+    const state = await this.state();
+    const accounts = state.accounts.map(({ id, email, method, savedAt, plan, quota, quotaUnavailable }) => ({
+      id, email, method, savedAt, plan, quota, quotaUnavailable,
+    }));
+    return { ...state, accounts, currentId: this.currentId };
   }
 
   /** 保存已验证的原生记录与展示信息；输入原文、索引和官方状态；返回更新结果，存储错误传播。 */
@@ -139,33 +142,6 @@ export class AntigravityAccounts {
         this.notice(onlySaved ? "Antigravity 当前账号已更新。" : `已保存 Antigravity 账号 ${result.account.email}。`);
       }
     });
-  }
-
-  /** 更新该账号的手工订阅日期；输入保存的账号 ID；取消时原样返回；找不到账号或存储失败时抛 Error。 */
-  async editSubscriptionDate(id: string): Promise<void> {
-    const account = (await this.state()).accounts.find(value => value.id === id);
-    if (!account) {throw new Error("该 Antigravity 账号尚未保存。");}
-    const valid = (value: string): boolean => {
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {return false;}
-      const date = new Date(value);
-      return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
-    };
-    const value = await vscode.window.showInputBox({
-      title: "填写 Antigravity 订阅到期日",
-      prompt: "以 Google One 上的日期为准，清空后确认可移除记录。",
-      placeHolder: "YYYY-MM-DD",
-      value: account.subscriptionDate,
-      validateInput: input => !input.trim() || valid(input.trim()) ? undefined : "请输入真实日期，格式 YYYY-MM-DD。",
-    });
-    if (value === undefined) {return;}
-    const date = value.trim();
-    if (date && !valid(date)) {throw new Error("Antigravity 订阅日期格式无效。");}
-    await this.operate(async () => {
-      const state = await this.state();
-      const accounts = state.accounts.map(value => value.id === id ? {...value, subscriptionDate: date || undefined} : value);
-      await atomicJson(this.file, {...state, accounts});
-    });
-    this.notice("Antigravity 订阅日期已更新。");
   }
 
   /** 保存当前身份后打开官方另一账号登录；无输入/返回；有在途任务或原生退出失败时拒绝。 */
