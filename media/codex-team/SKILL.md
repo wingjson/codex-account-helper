@@ -13,7 +13,7 @@ description: Read a project's saved executor, planning peer and code reviewer co
 3. 小修改和简单维护直接处理。需要规划互审时，使用已配置的 planReviewer 和 planReviewer2。两个规划位都空时，沿用 reviewer 或 reviewer2。没有独立审查者时，总负责人 自行核对设计。
 4. 已选择 coordinator 时，创建任务后先调用 run_role(role=coordinator, coordinatorStage=plan)，成功后按返回的 plan 组织后续工作。需要协作时明确目标、相对范围、带唯一 ID 的验收条件，并用 `create_task` 创建原任务。规划互审任务设置 `planReview:true`；普通小任务省略或设 false。把需求依据、职责边界和范围核对写入验收条件。保留 taskId；同一工作区只保留一个写入者，保留已有未提交修改作为本次比较基线。
 5. 按 task.planReviewRoles 依次派发（旧任务用 planReviewer）。有两位时让他们各自读同一份草案，各审一次，先等第一位结束再调用第二位。只有一位时默认一次，必要时复审一次。保留 stepKey/runId，核实终态后再定稿。规划角色只给意见。
-6. 总负责人 核对所有规划意见，用最后一个规划审查的 runId 调用 finalize_plan。对每项阻塞意见引用验收 ID，说明采纳或拒绝的依据。定稿后派发 executor。新互审撤销旧定稿，开始执行后冻结规划。
+6. 总负责人 核对所有规划意见，用最后一个规划审查的 runId 调用 finalize_plan。对每项阻塞意见引用验收 ID，说明采纳或拒绝的依据。定稿后派发 executor。若已选择 scriptExecutor，由父对话用 run_script 单独派发计划内的项目脚本，用 get_run 读取结果后继续原任务。新互审撤销旧定稿，开始执行后冻结规划。
 7. 使用 `run_role` 时明确 taskId、唯一 stepKey、角色和最新配置 revision。相同 stepKey 重试保持原参数；超时或断连先查原任务，不另建任务重发，不用 CLI --last/--continue 猜会话。提交后自动查询 `get_run`，沿用 cursor，必要时 waitMs=20000。认证切换暂停的规划互审必须用明确的原 resumeRunId 精确续接，不能替换为新草案；尚未收到 session ID 时，仅可在宿主已核实暂停后按原绑定、原草案只读重启。确认中断且没有评审结论时，用原任务、新 stepKey、原 resumeRunId 和相同评审输入重试。此类中断和认证暂停不占设计轮次。Cage 重试仍只收重新校验的脱敏摘要。
 8. 执行后先核对本次完整实际差异，包括新增、修改和删除文件，以及 scope 外和他人模块的变动；与任务开始时基线比较，不能把原有脏修改算作本轮。发现范围外变动先停止验收，说明事实并交由你判断必要性，不自动回滚用户文件。task.scope 是业务范围提示和局部产物快照，不是文件系统白名单，不能声称它全面拦住终端写入或主对话的操作。
 9. 按顺序对同一执行产物调用已配置的 reviewer 和 reviewer2，均传入相同的 afterRunId。总负责人 核对意见并决定验收。

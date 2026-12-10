@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, it } from "vitest";
 import { prepareCageBrief, restoreCageCriteria, simplifiedCageText, traditionalCageText } from "../src/agents/cageBrief";
-import { cageAllowance, cageStreamReachedReserve } from "../src/agents/adapters/cageQuota";
+import { cageAccount, cageAllowance, cageStreamReachedReserve } from "../src/agents/adapters/cageQuota";
 import type { RunInput } from "../src/agents/contracts";
 import { workerRequest } from "./agentFixtures";
 
@@ -60,10 +60,33 @@ it("converts Taiwan-style findings to Simplified Chinese without changing criter
 
 const now = 120000;
 function reported(five: number, week: number, observed = now) {
-  return { status: "completed", data: { detection_status: "ready", accounts: [{ source: "default", enabled: true, status: "ready", usage_status: "reported",
+  return { status: "completed", data: { detection_status: "ready", accounts: [{ id: "a".repeat(24), profile_id: "default", source: "default", enabled: true, status: "ready", usage_status: "reported",
     quota: { observed_at: observed, five_hour: { used_percentage: five, resets_at: now + 3600 }, seven_day: { used_percentage: week, resets_at: now + 86400 } },
   }] } };
 }
+
+it("reads the managed account when the unrelated default login is signed out", () => {
+  const response = reported(0, 0);
+  response.data.detection_status = "signed_out";
+  Object.assign(response.data.accounts[0], { source: "managed", profile_id: "b".repeat(24) });
+  expect(cageAccount(response)).toMatchObject({ id: "a".repeat(24), profileId: "b".repeat(24) });
+  expect(cageAllowance(response, now)).toBe("available");
+  response.data.accounts[0].quota.seven_day.used_percentage = 80;
+  expect(cageAllowance(response, now)).toBe("reserved");
+});
+
+it("keeps quota tied to the selected account and rejects ambiguous or unsafe login profiles", () => {
+  const response = reported(0, 0);
+  Object.assign(response.data.accounts[0], { source: "managed", profile_id: "b".repeat(24) });
+  response.data.accounts.push({ ...response.data.accounts[0], id: "c".repeat(24), profile_id: "d".repeat(24) });
+  expect(cageAccount(response)).toBeUndefined();
+  expect(cageAllowance(response, now)).toBe("unknown");
+  expect(cageAllowance(response, now, "a".repeat(24))).toBe("available");
+  response.data.accounts.shift();
+  expect(cageAllowance(response, now, "a".repeat(24))).toBe("unknown");
+  response.data.accounts[0].profile_id = "../../other-account";
+  expect(cageAccount(response)).toBeUndefined();
+});
 
 it("reserves 20 percent of either Cage quota and refuses stale or missing data", () => {
   expect(cageAllowance(reported(79.9, 79.9), now)).toBe("available");

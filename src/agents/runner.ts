@@ -140,12 +140,13 @@ export class AgentRunner {
       if (task.runs.some(run => run.state === "unknown")) {throw new Error("存在结果未知的运行，必须先核实，不能重复写入。");}
       if (task.runs.some(pending)) {throw new Error("此任务仍有执行或审查进行中。");}
       if (task.state !== "active" && task.state !== "blocked") {throw new Error("任务已经结束。");}
-      if (input.role === "executor" && repeatedBlock(task)) {throw new Error("相同产物重复出现相同阻塞意见，已停止返工，请汇报现状。");}
+      if ((input.role === "executor" || input.role === "scriptExecutor") && repeatedBlock(task)) {throw new Error("相同产物重复出现相同阻塞意见，已停止返工，请汇报现状。");}
       const role = input.role;
+      if ((role === "scriptExecutor") !== Boolean(input.scriptCommand)) {throw new Error("脚本执行者需要明确的脚本命令。");}
       if ((role === "coordinator") !== !!input.coordinatorStage) {throw new Error("总负责人调用需要 coordinatorStage，其余角色无需该参数。");}
       if (role === "coordinator") {
         if (!task.coordinatorRequired) {throw new Error("本任务沿用当前对话负责，请在新任务开始前选择总负责人。");}
-        if (input.coordinatorStage !== "accept" && task.runs.some(run => run.role === "executor")) {throw new Error("执行已经开始，方案记录已冻结。");}
+        if (input.coordinatorStage !== "accept" && task.runs.some(run => run.role === "executor" || run.role === "scriptExecutor")) {throw new Error("执行已经开始，方案记录已冻结。");}
         if (input.coordinatorStage === "finalize") {
           const reviews = latestPlanningRuns(task);
           if (!task.planReview || reviews.at(-1)?.id !== input.afterRunId || planningRoles(task).some(required => !reviews.some(run => run.role === required && run.state === "succeeded"))) {throw new Error("总负责人定稿必须引用本任务最新且全部完成的规划互审。");}
@@ -163,7 +164,7 @@ export class AgentRunner {
       }
       if (planning) {
         if (!task.planReview) {throw new Error("本任务未开启规划互审，请沿用原任务流程。");}
-        if (task.runs.some(run => run.role === "executor")) {throw new Error("执行已经开始，规划记录已冻结。");}
+        if (task.runs.some(run => run.role === "executor" || run.role === "scriptExecutor")) {throw new Error("执行已经开始，规划记录已冻结。");}
         const required = planningRoles(task);
         const reviews = latestPlanningRuns(task);
         if (!required.includes(role)) {throw new Error("该规划审查角色不属于本任务。");}
@@ -185,7 +186,7 @@ export class AgentRunner {
       const home = homeKey(process.env["CODEX_HOME"] ?? join(homedir(), ".codex"));
       if (binding.tool === "codex" && this.barriers.has(home)) {throw new Error("正在切换 Codex 账号，暂不接受新 Codex 调用。");}
       const count = task.runs.filter(run => run.role === "executor" && !run.authPaused).length;
-      if (input.role === "executor" && task.planReview) {
+      if ((input.role === "executor" || input.role === "scriptExecutor") && task.planReview) {
         const latest = latestPlanningRuns(task).at(-1);
         if (latest?.state !== "succeeded" || task.planApproval?.reviewRunId !== latest.id) {throw new Error("最新规划互审尚未成功完成并由总负责人 定稿，不能启动执行。");}
       }
@@ -206,12 +207,13 @@ export class AgentRunner {
           if (resume.binding.effort !== binding.effort || resume.binding.instructions !== binding.instructions) {throw new Error("重试须使用原评审配置。");}
           resumeSession = binding.tool === "claude-cage" ? null : resume.sessionId;
         } else if (resume.sessionId) {resumeSession = resume.sessionId;}
-        else if (!planning || !resume.authPaused || resume.binding.effort !== binding.effort || this.prompt(task, input, binding.instructions) !== resume.prompt) {throw new Error("没有可恢复会话；仅允许按原运行 ID、模型和原草案重启已核实暂停的只读规划互审。");}
+        else if (!planning || !resume.authPaused || resume.binding.effort !== binding.effort || this.prompt(task, input, binding.instructions, Boolean(config.settings.scriptExecutor)) !== resume.prompt) {throw new Error("没有可恢复会话；仅允许按原运行 ID、模型和原草案重启已核实暂停的只读规划互审。");}
         // 切号可能发生在 session 通知前；宿主已核实停止的只读原草案可重启，写入角色仍必须有会话 ID。
       }
-      const prompt = binding.tool === "claude-cage" ? prepareCageBrief(task, retry ? { ...input, resumeRunId: undefined } : input) : this.prompt(task, input, binding.instructions);
+      const prompt = binding.tool === "claude-cage" ? prepareCageBrief(task, retry ? { ...input, resumeRunId: undefined } : input) : this.prompt(task, input, binding.instructions, Boolean(config.settings.scriptExecutor));
       if (!runSchema.shape.prompt.safeParse(prompt).success) {throw new Error("协作交接提示过长，请缩短本次 prompt；定稿方案会自动带入，无需重复粘贴。");}
       const run: RunRecord = { id: randomUUID(), taskId: task.id, stepKey: input.stepKey, role: input.role, state: "queued", binding: structuredClone(binding), configRevision: config.revision, requestHash: hash, prompt, afterRunId: input.afterRunId ?? null, resumeRunId: input.resumeRunId ?? null, sessionId: null, actualModel: null, pid: null, command, codexHome: binding.tool === "codex" ? home : null, authPaused: false, startedAt: this.clock(), endedAt: null, result: "", reason: "", artifactId: null, snapshot: null, findings: [], events: [] };
+      if (input.scriptCommand) {run.scriptCommand = input.scriptCommand;}
       if (input.coordinatorStage) {run.coordinatorStage = input.coordinatorStage;}
       if (binding.tool === "claude-cage") {
         const editor: RoleBinding = config.settings.cageEditor ?? { tool: "codex", model: null, effort: null, instructions: "" };
@@ -248,7 +250,7 @@ export class AgentRunner {
       if (task.planApproval?.reviewRunId === input.reviewRunId && task.planApproval.finalPlan === input.finalPlan && task.planApproval.decisionNotes === input.decisionNotes) {return structuredClone(task);}
       if (task.runs.some(pending)) {throw new Error("此任务仍有执行或审查进行中，不能定稿。");}
       if (task.planApproval) {throw new Error("该规划已有定稿，提交内容冲突；不得改写原定稿记录。");}
-      if (task.runs.some(run => run.role === "executor")) {throw new Error("执行已经开始，规划记录已冻结。");}
+      if (task.runs.some(run => run.role === "executor" || run.role === "scriptExecutor")) {throw new Error("执行已经开始，规划记录已冻结。");}
       if (planningRoles(task).some(role => !reviews.some(run => run.role === role && run.state === "succeeded"))) {
         throw new Error("请先完成本任务配置的所有规划互审，再由总负责人 定稿。");
       }
@@ -273,17 +275,21 @@ export class AgentRunner {
   }
 
   /** 为角色形成有边界交接；输入任务/调用/职责；返回提示文本；不读取完整对话历史。 */
-  private prompt(task: TaskRecord, input: RunInput, instructions: string): string {
+  private prompt(task: TaskRecord, input: RunInput, instructions: string, separateScripts = false): string {
     if (input.role === "coordinator" && input.coordinatorStage) {
       const previous = task.runs.filter(run => run.state === "succeeded" && run.role !== "executor").slice(-6).map(run => ({ role: run.role, stage: run.coordinatorStage, result: run.result }));
       return `You are the selected project coordinator. Own the implementation plan, decisions on independent reviews, and final acceptance. Work read-only and do not delegate, modify files, commit or publish. Use only the actual evidence and current requirements.\nStage: ${input.coordinatorStage}\nGoal: ${task.goal}\nScope: ${JSON.stringify(task.scope)}\nAcceptance: ${JSON.stringify(task.criteria)}\nPrevious decisions and reviews: ${JSON.stringify(previous)}\nRole instructions: ${instructions}\nTask handoff: ${input.prompt}\nReturn ONLY JSON: ${coordinatorResultFormats[input.coordinatorStage]}`;
+    }
+    if (input.role === "scriptExecutor") {
+      return `Run the authorized project script below, within its existing permissions. Report the command, exit status and relevant output. Stop on denial. Do not edit source or delegate.\nProject: ${task.project.root}\nScope: ${JSON.stringify(task.scope)}\nRole instructions: ${instructions}\nScript handoff: ${input.prompt}\nExecute this exact command: ${input.scriptCommand}`;
     }
     const review = input.role !== "executor" ? '\nReturn ONLY JSON: {"findings":[{"criterionId":"existing criterion ID","severity":"blocking or suggestion","description":"specific defect","evidence":"file/line, draft passage or test evidence"}]}. Return {"findings":[]} when no defect blocks acceptance. Do not invent extra requirements. Do not write files or run modifying commands. Use read tools; Codex may use read-only inspection commands inside its read-only sandbox. Do not delegate, commit, push, publish, or access credentials.' : "\nImplement within scope; preserve existing user changes. Report changed files, commands actually run and results, and any unmet criteria. Do not delegate, commit, push, publish, or access credentials.";
     const planning = (input.role === "planReviewer" || input.role === "planReviewer2") ? "\nReview the coordinator draft only. Check current requirement evidence, existing capabilities and dependencies, module ownership, and the smallest complete solution. Identify necessary cross-module effects and how to verify them. Advise only; the coordinator decides which findings to adopt or reject and explicitly finalizes the plan before execution." : "";
     // Scope 是提示中的业务边界，不是文件系统写入白名单；只读权限由原生工具控制。
     const draft = [...task.runs].reverse().find(run => run.role === "coordinator" && run.coordinatorStage === "plan" && run.state === "succeeded");
     const approved = input.role === "executor" && task.planReview ? `\nCoordinator final plan:\n${task.planApproval?.finalPlan}\nDecision notes:\n${task.planApproval?.decisionNotes}` : task.coordinatorRequired && draft ? `\nCoordinator plan:\n${coordinatorPlanSchema.parse(JSON.parse(draft.result)).plan}` : "";
-    return `You are a delegated ${input.role}; the coordinator remains responsible for planning and final acceptance.\nGoal: ${task.goal}\nScope: ${JSON.stringify(task.scope)}\nAcceptance: ${JSON.stringify(task.criteria)}\nRole instructions: ${instructions}\nTask instructions: ${input.prompt}${approved}${planning}${review}`;
+    const scriptHandoff = separateScripts && input.role === "executor" ? "\nA separate script executor is configured. Give the parent the exact project script, arguments, working directory and expected result for planned script steps; the parent dispatches run_script and collects the result. Never report an unexecuted step as complete." : "";
+    return `You are a delegated ${input.role}; the coordinator remains responsible for planning and final acceptance.\nGoal: ${task.goal}\nScope: ${JSON.stringify(task.scope)}\nAcceptance: ${JSON.stringify(task.criteria)}\nRole instructions: ${instructions}\nTask instructions: ${input.prompt}${approved}${planning}${review}${scriptHandoff}`;
   }
 
   /** 启动并跟踪一次工具；输入内部任务/调用/路径/会话/剩余毫秒（null 不限时）；返回完成 Promise；错误转为记录，不自动重发。 */
@@ -377,7 +383,7 @@ export class AgentRunner {
             if ("evidence" in decision && decision.evidence.some(row => !task.criteria.some(criterion => criterion.id === row.criterionId))) {throw new Error("总负责人引用了未提供的验收条件。");}
             run.result = JSON.stringify(decision);
           } catch (error) {run.state = "failed"; run.reason = `总负责人结果无效：${diagnostic(String(error))}`;}
-        } else {
+        } else if (run.role !== "scriptExecutor") {
           try {
             const parsed: unknown = JSON.parse(run.result.trim().replace(/^```(?:json)?\s*/, "").replace(/\s*```$/, ""));
             const findings = reviewSchema.parse(parsed).findings;

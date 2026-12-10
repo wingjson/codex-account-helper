@@ -20,6 +20,25 @@ async function setup(){
  await writeFile(join(root,'mcp.json'),JSON.stringify(servers));return {root,entry,directory,servers};
 }
 describe('helper-owned MCP registration',()=>{
+ it('upgrades an existing enabled helper during activation without changing approval settings',async()=>{
+  const {root,entry,directory,servers}=await setup();
+  await expect(registerTeamMcp(process.execPath,process.execPath,entry,directory,root,true)).resolves.toBe(true);
+  const saved=JSON.parse(await readFile(join(root,'mcp.json'),'utf8'));
+  expect(saved[0]).toEqual(servers[0]);expect(saved[1].transport.args).toEqual([resolve(entry),'--data',resolve(directory)]);
+  await expect(readFile(join(root,'requests.json'))).rejects.toMatchObject({code:'ENOENT'});
+  await expect(registerTeamMcp(process.execPath,process.execPath,entry,directory,root,true)).resolves.toBe(false);
+ });
+ it.each(['absent','disabled','newer','release'])('does not replace an %s registration during activation',async variant=>{
+  const {root,entry,directory,servers}=await setup();
+  if(variant==='absent')servers.pop();
+  if(variant==='disabled')servers[1]!.enabled=false;
+  if(variant==='newer')servers[1]!.transport.args[0]=entry.replace('pre.14','pre.15');
+  if(variant==='release')servers[1]!.transport.args[0]=entry.replace('-pre.14','');
+  const before=JSON.stringify(servers);await writeFile(join(root,'mcp.json'),before);
+  await expect(registerTeamMcp(process.execPath,process.execPath,entry,directory,root,true)).resolves.toBe(false);
+  expect(await readFile(join(root,'mcp.json'),'utf8')).toBe(before);
+  await expect(readFile(join(root,'requests.json'))).rejects.toMatchObject({code:'ENOENT'});
+ });
  it('replaces its previous version path and grants only dispatch and plan-finalization approval while retaining other servers',async()=>{
   const {root,entry,directory,servers}=await setup();
   await expect(registerTeamMcp(process.execPath,process.execPath,entry,directory,root)).resolves.toBe(true);

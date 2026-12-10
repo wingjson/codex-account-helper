@@ -4,7 +4,7 @@ export const toolSchema = z.enum(["codex", "claude", "grok", "antigravity", "cla
 export type ToolId = z.infer<typeof toolSchema>;
 const planningRoleSchema = z.enum(["planReviewer", "planReviewer2"]);
 export type PlanningRole = z.infer<typeof planningRoleSchema>;
-const runRoleSchema = z.enum(["coordinator", "cageEditor", "executor", "reviewer", "reviewer2", ...planningRoleSchema.options]);
+const runRoleSchema = z.enum(["coordinator", "cageEditor", "executor", "scriptExecutor", "reviewer", "reviewer2", ...planningRoleSchema.options]);
 export const coordinatorStageSchema = z.enum(["plan", "finalize", "accept"]);
 
 export const roleSchema = z.object({
@@ -31,13 +31,14 @@ export const toolsSchema = z.object({
 export const editableConfigSchema = z.object({
   coordinator: roleSchema.nullable().optional().describe("总负责人，负责方案、定稿与验收；空值沿用当前对话"),
   cageEditor: roleSchema.nullable().optional().describe("Cage 发送前的话术润色者，使用 Codex 或 Antigravity；空值沿用 Codex"),
+  scriptExecutor: roleSchema.nullable().optional().describe("负责项目脚本运行的工具与模型；留空沿用普通执行流程"),
   enabled: z.boolean(), executor: roleSchema.nullable(), reviewer: roleSchema.nullable(),
   reviewer2: roleSchema.nullable().optional().describe("第二位獨立審查者，使用同一版執行產物。"),
   planReviewer: roleSchema.nullable().optional().describe("只读规划互审者；缺省或空值沿用代码审查者，不改写原角色配置"),
   planReviewer2: roleSchema.nullable().optional().describe("第二位独立的只读规划互审者；空值表示不启用。"),
   tools: toolsSchema, limits: limitsSchema,
 }).strict().refine(x => !x.enabled || x.executor !== null, "请先选择执行者，再启用协作。")
-  .refine(x => x.executor?.tool !== "claude-cage", "Claude Cage 用于只读规划与文字审查。")
+  .refine(x => x.executor?.tool !== "claude-cage" && x.scriptExecutor?.tool !== "claude-cage", "Claude Cage 用于只读规划与文字审查。")
   .refine(x => !x.cageEditor || x.cageEditor.tool === "codex" || x.cageEditor.tool === "antigravity", "Cage 话术润色请选择 Codex 或 Antigravity。");
 export type EditableConfig = z.infer<typeof editableConfigSchema>;
 export const projectSchema = z.object({ id: z.string().regex(/^[a-f0-9]{32}$/), root: z.string().min(1) }).strict();
@@ -86,6 +87,7 @@ export const snapshotSchema = z.record(z.string(), z.string());
 export type Snapshot = z.infer<typeof snapshotSchema>;
 export const runSchema = z.object({
   id: z.string().uuid(), taskId: z.string().uuid(), stepKey: z.string().min(1).max(160),
+  scriptCommand: z.string().min(1).max(16000).optional(),
   role: runRoleSchema, state: z.enum(["queued", "running", "succeeded", "failed", "needs_input", "cancelled", "unknown"]),
   coordinatorStage: coordinatorStageSchema.optional().describe("总负责人本轮的方案、定稿或验收职责"),
   cagePolish: cagePolishSchema.optional().describe("Cage 发送前实际运行的话术润色记录，保留所用工具与结果"),
@@ -133,6 +135,7 @@ export function summarizeTask(task: TaskRecord): TaskSummary {
   }) });
 }
 export const runInputSchema = z.object({
+  scriptCommand: z.string().trim().min(1).max(16000).optional().describe("Exact command requested for the script executor"),
   taskId: z.string().uuid(), stepKey: z.string().min(1).max(160), role: runRoleSchema.exclude(["cageEditor"]),
   coordinatorStage: coordinatorStageSchema.optional().describe("role=coordinator 时指定 plan、finalize 或 accept"),
   prompt: z.string().min(1).max(48000), expectedRevision: z.number().int().positive(),

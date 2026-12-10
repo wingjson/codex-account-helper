@@ -26,6 +26,13 @@ export function diagnostic(text: string): string {
     .replace(/Bearer\s+[A-Za-z0-9._~+/-]+/gi, "Bearer [已隐藏]").slice(-8192);
 }
 
+/** 核对原生命令请求与父对话指定的脚本；输入未知请求和预期命令，未指定时不匹配；返回是否逐字一致；不抛约定异常。 */
+export function matchesScriptCommand(rawInput: unknown, expected: string | undefined): boolean {
+  const input = record(rawInput);
+  const command = input?.["CommandLine"] ?? input?.["commandLine"] ?? input?.["command"];
+  return typeof command === "string" && !!expected && command === expected;
+}
+
 /** 从未知对象读取字符串字段；输入对象和键；返回字符串或空值；不抛异常。 */
 export function field(value: unknown, key: string): string | null {
   const result = record(value)?.[key];
@@ -82,7 +89,7 @@ interface JsonWorkerRuntime {
 }
 
 /** 驱动 CLI JSONL；输入调用/argv/解码器/事件回调；返回拥有进程的句柄；启动错误抛出，协议失败成为结果。 */
-export async function jsonWorker(request: WorkerRequest, args: string[], decode: (value: unknown, state: JsonProgress) => void, launcher: Launcher, runtime?: JsonWorkerRuntime): Promise<WorkerHandle> {
+export async function jsonWorker(request: { profile: WorkerRequest["profile"]; task: { project: { root: string } }; run: Pick<WorkerRequest["run"], "id" | "prompt"> }, args: string[], decode: (value: unknown, state: JsonProgress) => void, launcher: Launcher, runtime?: JsonWorkerRuntime): Promise<WorkerHandle> {
   await checkExecutable(request.profile.command);
   const child = launcher(request.profile.command, args, {
     cwd: runtime?.cwd ?? request.task.project.root, windowsHide: true, detached: true,

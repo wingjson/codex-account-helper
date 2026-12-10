@@ -36,7 +36,8 @@ describe('Antigravity integration', () => {
     expect(editableConfigSchema.parse({ ...old, executor: { tool: 'antigravity', model: 'gemini-test', effort: 'high', instructions: '' } }).executor?.tool).toBe('antigravity');
   });
   it('offers Antigravity for every role and its native path', () => {
-    expect(teamMarkup().match(/<option value="antigravity">/g)).toHaveLength(7);
+    expect(teamMarkup().match(/<option value="antigravity">/g)).toHaveLength(8);
+    expect(teamMarkup()).toMatch(/id="team-scriptExecutor-tool"[^<]*>[\s\S]*?<option value="grok">Grok<\/option>/);
     expect(teamMarkup()).toContain('id="team-path-antigravity"');
   });
   it('accepts native Neon settings and resolves the old Cage alias before launching the CLI', async () => {
@@ -103,6 +104,13 @@ describe('Antigravity integration', () => {
   it('allows the configured executor to edit within its project', async () => {
     const value = await request('WRITE_PROBE'); const handle = await (await adapter()).start(value, () => undefined);
     expect((await handle.done).state).toBe('succeeded'); expect(await readFile(join(value.task.project.root, 'written.txt'), 'utf8')).toBe('written');
+  });
+  it.each([['npm test', 'succeeded'], ['npm run other', 'needs_input']])('checks the exact script command %s', async (command, state) => {
+    const value = await request('EXECUTE_PROBE');
+    value.run.role = 'scriptExecutor';
+    value.run.scriptCommand = command;
+    const handle = await (await adapter()).start(value, () => undefined);
+    expect((await handle.done).state).toBe(state);
   });
   it('allows native executor validation commands which do not carry locations', async () => {
     const value = await request('EXECUTE_PROBE'); const handle = await (await adapter()).start(value, () => undefined);

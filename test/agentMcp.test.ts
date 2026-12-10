@@ -19,6 +19,7 @@ describe('Codex MCP interface',()=>{
   const server=createTeamServer(local);const client=new Client({name:'acceptance-client',version:'1'});
   const [left,right]=InMemoryTransport.createLinkedPair();await server.connect(left);await client.connect(right);cleanup.push(()=>client.close());cleanup.push(()=>server.close());
   const tools=await client.listTools();expect(tools.tools.map(x=>x.name)).toContain('run_role');
+  expect(tools.tools.map(x=>x.name)).toContain('run_script');
   expect(tools.tools.map(x=>x.name)).toContain('list_projects');
   const projects=await client.callTool({name:'list_projects',arguments:{}});
   expect(JSON.parse(projects.content.find(x=>x.type==='text')?.text??'[]')[0].project.root).toBe(root);

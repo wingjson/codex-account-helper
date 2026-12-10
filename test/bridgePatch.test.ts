@@ -1,8 +1,11 @@
 import { it, expect } from "vitest";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
+import { transform } from "esbuild";
 import { installOfficialBridge, patchVerifiedText } from "../src/bridgePatch";
 it("官方文件哈希不符时拒绝注入，避免修改用户已改过或升级后的扩展", () => {
   expect(() =>
@@ -22,18 +25,19 @@ it("只在校验通过且注入点唯一时修改", () => {
   ).toThrow(/唯一/);
 });
 
-async function futureBundle() {
+async function futureBundle(layout = "vite") {
   const scratch = await realpath(tmpdir());
   const root = await mkdtemp(join(scratch, "helper-adaptive-"));
   const extension = join(root, "official");
   const helper = join(root, "helper");
   const assets = join(extension, "webview", "assets");
   const host = join(extension, "out", "extension.js");
-  const bus = join(assets, "app-initial-abad1dea.js");
-  const router = join(assets, "app-initial-cafef00d.js");
+  const bus = join(assets, layout === "rspack" ? "348410.975e5ff797.js" : "app-initial-abad1dea.js");
+  const router = join(assets, layout === "rspack" ? "async/757097.f354b4f05f.js" : "app-initial-cafef00d.js");
   const version = "99.1121.804";
   await mkdir(join(extension, "out"), { recursive: true });
   await mkdir(assets, { recursive: true });
+  if (layout === "rspack") { await mkdir(join(assets, "async")); }
   await mkdir(join(helper, "media"), { recursive: true });
   await writeFile(join(extension, "package.json"), JSON.stringify({ name: "chatgpt", publisher: "openai", main: "./out/extension.js", version }));
   await writeFile(join(helper, "media", "official-bridge.cjs"), "exports.install=()=>{};");
@@ -42,6 +46,13 @@ async function futureBundle() {
     "s$.push(api$.window.registerCustomEditorProvider(Native$.customEditorViewType,p$,{}));}");
   await writeFile(bus, "let sender$;function init$(){sender$=acquireVsCodeApi()}function send$(e){sender$.postMessage(e)}" +
     "class Bus$ {deliverOrBufferMessage(packet$){for(let{intercept:check$}of this.hostMessageInterceptors){if(check$(packet$))return}}}");
+  if (layout === "rspack") { await writeFile(bus,
+    'var modules={Api(e$,a$,q$){let sender$=acquireVsCodeApi();q$.d(a$,{},{F:sender$})},Bus(e$,a$,q$){' +
+    'function chunk(value){return value?.fragment===true}function assembler(){return{receive(value){return value.stage==="pending"?{type:"pending"}:{type:"complete",message:value.message}}}}' +
+    'function unwrap(event$,view$){let origin$=view$.location.origin,allowed$=!1;if(event$.origin===origin$&&(allowed$=!0),!allowed$)return null;let packet$=event$.data;' +
+    'if(chunk(packet$)){let decoded$=assembler(view$).receive(packet$);if("pending"===decoded$.type)return null;packet$=decoded$.message}' +
+    'return null==packet$||"object"!=typeof packet$||"string"!=typeof packet$.type?null:packet$}' +
+    'q$.d(a$,{},{receive:unwrap})}};export{modules as __webpack_modules__}'); }
   await writeFile(router, "function route$(){return assert$(ready$(),\x60useLocation() may be used only in the context of a <Router> component.\x60),React$.useContext(Context$).location}");
   return { root, scratch, extension, helper, host, bus, router, version, assets };
 }
@@ -52,8 +63,8 @@ async function cleanup(fixture: Awaited<ReturnType<typeof futureBundle>>) {
   await rm(target, { recursive: true, force: true });
 }
 
-it("installs and reuses an adapter for a new release with renamed files and bindings", async () => {
-  const f = await futureBundle();
+it.each(["vite", "rspack"])("installs and reuses an adapter for a new %s release with renamed files and bindings", async layout => {
+  const f = await futureBundle(layout);
   try {
     const results = await Promise.all([installOfficialBridge(f.extension, f.helper), installOfficialBridge(f.extension, f.helper)]);
     expect(results.filter(changed => changed)).toHaveLength(1);
@@ -70,6 +81,68 @@ it("installs and reuses an adapter for a new release with renamed files and bind
     await cleanup(f);
   }
 });
+
+it.each(["origin", "fragment", "api", "duplicate"])("leaves all files untouched when the Rspack %s contract changes", async kind => {
+  const f = await futureBundle("rspack");
+  try {
+    let text = await readFile(f.bus, "utf8");
+    if (kind === "origin") { text = text.replace('if(event$.origin===origin$&&(allowed$=!0),!allowed$)return null;', ''); }
+    if (kind === "fragment") { text = text.replace('if("pending"===decoded$.type)return null;', ''); }
+    if (kind === "api") { text = text.replace('F:sender$', 'F:otherSender'); }
+    await writeFile(f.bus, text);
+    if (kind === "duplicate") { await cp(f.bus, join(f.assets, "348411.123abc.js")); }
+    const host = await readFile(f.host, "utf8");
+    await expect(installOfficialBridge(f.extension, f.helper)).rejects.toThrow(/页面消息/);
+    expect(await readFile(f.host, "utf8")).toBe(host);
+    expect(await readFile(f.bus, "utf8")).toBe(text);
+    await expect(stat(join(f.extension, ".codex-helper-backup"))).rejects.toMatchObject({ code: "ENOENT" });
+  } finally { await cleanup(f); }
+});
+
+it("handles probes only after native origin and fragment validation and preserves ordinary messages", async () => {
+  const f = await futureBundle("rspack");
+  try {
+    await installOfficialBridge(f.extension, f.helper);
+    const text = (await readFile(f.bus, "utf8")).replace('export{modules as __webpack_modules__}', '');
+    const source = text + ';const target={};modules.Bus(null,target,{d:(out,_unused,values)=>Object.assign(out,values)});target.receive;';
+    const reports: unknown[] = [];
+    const receive = runInNewContext(source, { globalThis: { __codexHelperReportRoute: (...args: unknown[]) => reports.push(args), __codexHelperLastRoute: "/" } }) as (event: object, view: object) => unknown;
+    const view = { location: { origin: "vscode-webview://fixture" } };
+    const probe = { type: "codex-helper-probe", requestId: "probe" };
+    expect(receive({ origin: "other", data: probe }, view)).toBeNull();
+    expect(receive({ origin: view.location.origin, data: { fragment: true, stage: "pending", message: probe } }, view)).toBeNull();
+    expect(reports).toHaveLength(0);
+    expect(receive({ origin: view.location.origin, data: { fragment: true, message: probe } }, view)).toBeNull();
+    expect(reports).toEqual([["/", "probe"]]);
+    const ordinary = { type: "ordinary" };
+    expect(receive({ origin: view.location.origin, data: ordinary }, view)).toBe(ordinary);
+  } finally { await cleanup(f); }
+});
+
+const currentUpstream = process.env["CODEX_CURRENT_BRIDGE_UPSTREAM"];
+it.skipIf(!currentUpstream)("adapts the current installed official Rspack host, message bus and lazy router", async () => {
+  const f = await futureBundle("rspack");
+  try {
+    const files = ["package.json", "out/extension.js", "webview/assets/348410.975e5ff797.js", "webview/assets/async/757097.f354b4f05f.js"];
+    for (const file of files) {
+      const backup = join(currentUpstream!, ".codex-helper-backup", file);
+      await cp(existsSync(backup) ? backup : join(currentUpstream!, file), join(f.extension, file));
+    }
+    const originals = await Promise.all([f.host, f.bus, f.router].map(file => readFile(file, "utf8")));
+    expect(await installOfficialBridge(f.extension, f.helper)).toBe(true);
+    const next = await Promise.all([f.host, f.bus, f.router].map(file => readFile(file, "utf8")));
+    expect(next[0]).toContain('require("./codex-helper-bridge.cjs").install(');
+    expect(next[1]).toContain('r?.type==="codex-helper-probe"');
+    expect(next[1]).toContain('d.postMessage({type:"codex-helper-view-route"');
+    expect(next[2]).toContain('let location=u.useContext(th).location;');
+    for (const text of next) {
+      await expect(transform(text, { loader: "js", format: "esm", target: "esnext", logLevel: "silent" })).resolves.toBeDefined();
+    }
+    const backups = await Promise.all(files.slice(1).map(file => readFile(join(f.extension, ".codex-helper-backup", file), "utf8")));
+    expect(backups).toEqual(originals);
+    expect(await installOfficialBridge(f.extension, f.helper)).toBe(false);
+  } finally { await cleanup(f); }
+}, 30000);
 
 it.each(["missing", "ambiguous"])("preserves an official bundle when the route point is %s", async condition => {
   const f = await futureBundle();

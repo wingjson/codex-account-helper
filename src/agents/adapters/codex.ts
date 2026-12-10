@@ -35,7 +35,7 @@ export class CodexAdapter implements WorkerAdapter {
     const raw = await metadata(request.profile.command, ["mcp", "list", "--json"], request.task.project.root, this.launcher, { ...process.env, ...(request.profile.codexHome ? { CODEX_HOME: request.profile.codexHome } : {}) });
     const servers: unknown = JSON.parse(raw);
     if (!Array.isArray(servers)) {throw new Error("无法确认 Codex MCP 隔离状态。");}
-    const args = ["exec", "--json", "--sandbox", request.run.role === "executor" ? "workspace-write" : "read-only", "--skip-git-repo-check", "-c", "features.multi_agent=false", "-c", 'approval_policy="never"'];
+    const args = ["exec", "--json", "--sandbox", (request.run.role === "executor" || request.run.role === "scriptExecutor") ? "workspace-write" : "read-only", "--skip-git-repo-check", "-c", "features.multi_agent=false", "-c", 'approval_policy="never"'];
     for (const name of new Set([...servers.map(server => field(server, "name")), "codex_team"])) {
       if (name) {
         if (!/^[A-Za-z0-9_-]+$/.test(name)) {throw new Error("存在不能安全隔离的 MCP 名称，未启动 Codex worker。");}

@@ -4,7 +4,7 @@ import { client, methods, ndJsonStream, type ClientConnection, type NewSessionRe
 import { record } from "../../models";
 import { localTimeContext } from "../localTimeContext";
 import type { Capabilities, ToolProfile, WorkerAdapter, WorkerEvent, WorkerHandle, WorkerRequest, WorkerResult } from "../contracts";
-import { checkExecutable, diagnostic, event, field, launch, stopProcess, type Launcher } from "./process";
+import { matchesScriptCommand, checkExecutable, diagnostic, event, field, launch, stopProcess, type Launcher } from "./process";
 
 type Options = NonNullable<NewSessionResponse["configOptions"]>;
 type Category = "model" | "thought_level";
@@ -98,7 +98,9 @@ export class GrokAdapter implements WorkerAdapter {
       const kind = p.toolCall.kind;
       const read = kind === "read" || kind === "search";
       const write = request.run.role === "executor" && ["edit", "execute", "delete", "move"].includes(kind ?? "") && inside(p, request.task.project.root);
-      const option = read || write ? p.options.find(x => x.kind === "allow_once") : undefined;
+      const script = request.run.role === "scriptExecutor" && kind === "execute" && matchesScriptCommand(p.toolCall.rawInput, request.run.scriptCommand)
+        && (!p.toolCall.locations?.length || inside(p, request.task.project.root));
+      const option = read || write || script ? p.options.find(x => x.kind === "allow_once") : undefined;
       event(emit, "tool", `${kind ?? "unknown"}: ${p.toolCall.title ?? "工具请求"}`);
       if (!option) {denied = true;}
       return { outcome: option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" } };

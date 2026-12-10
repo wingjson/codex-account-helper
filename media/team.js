@@ -1,6 +1,6 @@
 /* 配置与状态页；执行、审查和交接由官方 Codex 经 MCP 完成。 */
 (() => {
-  const roles = ["coordinator", "planReviewer", "planReviewer2", "executor", "reviewer", "reviewer2", "cageEditor"], tools = ["codex", "claude", "grok", "antigravity", "claude-cage"];
+  const roles = ["coordinator", "planReviewer", "planReviewer2", "executor", "scriptExecutor", "reviewer", "reviewer2", "cageEditor"], tools = ["codex", "claude", "grok", "antigravity", "claude-cage"];
   let root = "", revision = 0, dirty = false, busy = false, active = false, forceReload = false, serial = 0, paths = {};
   const capabilities = new Map(), requests = new Map();
   const value = id => byId(id).value.trim();
@@ -66,7 +66,7 @@
       }
     }
     effort.value = kept || "";
-    byId(`team-${role}-capability`).textContent = tool ? cap?.detail ?? "模型与思考等级待读取；可填写已有服务商模型 ID。" : role === "coordinator" ? "选择工具后，由它负责方案、定稿和最终验收。留空沿用当前对话。" : role === "cageEditor" ? "默认由 Codex 润色。也可选择 Antigravity 的模型，每次发送 Cage 前都会运行并检查脱敏内容。" : role === "planReviewer" ? "两位规划审查者都留空时沿用代码审查者；都未配置时由总负责人自行规划。是否互审按任务需要判断。" : role === "planReviewer2" ? "可选。独立审查同一份草案，由总负责人综合意见。" : (role === "reviewer" || role === "reviewer2") ? "可选。每位审查者独立给出意见，由总负责人验收。" : "选择本次项目的默认执行工具。";
+    byId(`team-${role}-capability`).textContent = tool ? cap?.detail ?? "模型与思考等级待读取；可填写已有服务商模型 ID。" : role === "coordinator" ? "选择工具后，由它负责方案、定稿和最终验收。留空沿用当前对话。" : role === "cageEditor" ? "默认由 Codex 润色。也可选择 Antigravity 的模型，每次发送 Cage 前都会运行并检查脱敏内容。" : role === "planReviewer" ? "两位规划审查者都留空时沿用代码审查者；都未配置时由总负责人自行规划。是否互审按任务需要判断。" : role === "planReviewer2" ? "可选。独立审查同一份草案，由总负责人综合意见。" : (role === "reviewer" || role === "reviewer2") ? "可选。每位审查者独立给出意见，由总负责人验收。" : role === "scriptExecutor" ? "可选。只负责已指派的脚本运行。" : "选择本次项目的默认执行工具。";
     if (cap?.error) byId(`team-${role}-capability`).textContent = "能力读取失败：" + cap.error;
     else if (cap && !levels) byId(`team-${role}-capability`).textContent += " 选择列表中的模型可查看可用强度。";
     else if (cap && levels?.length === 0) byId(`team-${role}-capability`).textContent += " 当前模型没有可核实的独立强度选项。";
@@ -96,7 +96,7 @@
     for (const role of roles) probe(value(`team-${role}-tool`)); preview();
   }
   const labels = { active: "进行中", blocked: "已停止，等待处理", succeeded: "已完成", incomplete: "尚未全部验收", cancelled: "已取消", queued: "正在启动", running: "正在运行", failed: "调用失败", needs_input: "需要处理权限或授权", unknown: "结果未知，禁止重复提交" };
-  const roleLabels = { coordinator: "总负责人", cageEditor: "Cage 话术润色", planReviewer: "规划互审一", planReviewer2: "规划互审二", executor: "执行", reviewer: "審查者一", reviewer2: "審查者二" };
+  const roleLabels = { coordinator: "总负责人", cageEditor: "Cage 话术润色", planReviewer: "规划互审一", planReviewer2: "规划互审二", executor: "执行", scriptExecutor: "脚本执行者", reviewer: "審查者一", reviewer2: "審查者二" };
   function renderTasks(tasks) {
     const target = byId("team-tasks"); target.replaceChildren();
     if (!tasks?.length) { target.append(element("div", "team-empty", "还没有协作任务。保存配置后，照常到 Codex 对话里提需求。")); return; }
@@ -138,7 +138,7 @@
   byId("team-save").onclick = () => {
     if (!root || busy) return;
     const binding = role => { const tool = value(`team-${role}-tool`); return tool ? { tool, model: value(`team-${role}-model`) || null, effort: value(`team-${role}-effort`) || null, instructions: byId(`team-${role}-instructions`).value } : null; };
-    const settings = { enabled: byId("team-enabled").checked, coordinator: binding("coordinator"), cageEditor: binding("cageEditor"), planReviewer: binding("planReviewer"), planReviewer2: binding("planReviewer2"), executor: binding("executor"), reviewer: binding("reviewer"), reviewer2: binding("reviewer2"), tools: Object.fromEntries(tools.map(tool => [tool, pathFor(tool) || null])), limits: { reworks: Number(byId("team-reworks").value), runMinutes: Number(byId("team-run-minutes").value), taskMinutes: Number(byId("team-task-minutes").value) } };
+    const settings = { enabled: byId("team-enabled").checked, coordinator: binding("coordinator"), cageEditor: binding("cageEditor"), planReviewer: binding("planReviewer"), planReviewer2: binding("planReviewer2"), executor: binding("executor"), scriptExecutor: binding("scriptExecutor"), reviewer: binding("reviewer"), reviewer2: binding("reviewer2"), tools: Object.fromEntries(tools.map(tool => [tool, pathFor(tool) || null])), limits: { reworks: Number(byId("team-reworks").value), runMinutes: Number(byId("team-run-minutes").value), taskMinutes: Number(byId("team-task-minutes").value) } };
     if (settings.enabled && !settings.executor) { notice("请先选择执行者，再启用协作。", true); return; }
     for (const role of roles) {
       const { levels } = roleCapabilities(role), selectedEffort = settings[role]?.effort;

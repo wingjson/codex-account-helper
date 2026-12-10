@@ -138,6 +138,13 @@ export async function activate(
   context.subscriptions.push(bar);
   await officialUpdates.ready;
   await runtime.start();
+  try {
+    if (await agents.refreshRegistration()) {
+      log.info("已将协作工具入口更新到当前助手版本；已打开的 Codex 对话重新加载窗口后生效。");
+    }
+  } catch (error) {
+    log.warn(error instanceof Error ? `协作工具入口升级失败：${error.message}` : "协作工具入口升级失败，原配置已保留。");
+  }
   void inspectPreviousWindow(context, runtime.store, log).catch(() => {
     log.warn("上次启动的窗口断点未能核对。");
   });

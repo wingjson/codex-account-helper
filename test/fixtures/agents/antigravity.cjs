@@ -58,7 +58,7 @@ createInterface({ input: process.stdin }).on('line', line => {
       pending = message;
       const execute = prompt.includes('EXECUTE_PROBE');
       const locations = execute || prompt.includes('WRITE_NO_LOCATIONS') ? undefined : [{ path: join(process.cwd(), prompt.includes('WRITE_OUTSIDE') ? '..' : '.', 'written.txt') }];
-      return output({ jsonrpc: '2.0', id: 900, method: 'session/request_permission', params: { sessionId: loaded || 'new-session', toolCall: { toolCallId: 'edit', title: execute ? 'Run validation command' : 'Edit file', kind: execute ? 'execute' : 'edit', ...(locations ? { locations } : {}) }, options: [{ optionId: 'allow', name: 'Allow once', kind: 'allow_once' }, { optionId: 'deny', name: 'Reject', kind: 'reject_once' }] } });
+      return output({ jsonrpc: '2.0', id: 900, method: 'session/request_permission', params: { sessionId: loaded || 'new-session', toolCall: { toolCallId: 'edit', title: execute ? 'Run validation command' : 'Edit file', kind: execute ? 'execute' : 'edit', ...(execute ? {rawInput:{CommandLine:'npm test'}} : {}), ...(locations ? { locations } : {}) }, options: [{ optionId: 'allow', name: 'Allow once', kind: 'allow_once' }, { optionId: 'deny', name: 'Reject', kind: 'reject_once' }] } });
     }
     output({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: loaded || 'new-session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ANTIGRAVITY_OK' } } } });
     result({ stopReason: 'end_turn' });

@@ -1,0 +1,133 @@
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { afterEach, expect, it, vi } from 'vitest';
+import { ClaudeCageAdapter } from '../src/agents/adapters/claudeCage';
+import type { Launcher } from '../src/agents/adapters/process';
+import { workerRequest } from './agentFixtures';
+
+vi.mock('node:fs/promises', async original => {
+  const actual = await original<typeof import('node:fs/promises')>();
+  return { ...actual, readFile: async (file: Parameters<typeof actual.readFile>[0], options: Parameters<typeof actual.readFile>[1]) =>
+    file.toString().endsWith('cage-tw-exit.sha256')
+      ? createHash('sha256').update(JSON.stringify(['fixture', '192.0.2.1'])).digest('hex')
+      : actual.readFile(file, options) };
+});
+
+const roots: string[] = [];
+afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
+
+async function setup(mode = '') {
+  const root = await mkdtemp(join(tmpdir(), 'helper-cage-account-')); roots.push(root);
+  const request = workerRequest(root, 'claude', 'reviewer', '請確認這份摘要。');
+  request.run.binding.tool = 'claude-cage';
+  const launcher: Launcher = (_command, args, options) => spawn(process.execPath, [resolve('test/fixtures/agents/cage.cjs'), ...args], {
+    ...options, stdio: 'pipe', env: { ...options.env, CAGE_TEST_ROOT: root, CAGE_TEST_MODE: mode },
+  });
+  const calls = async (): Promise<{ args: string[]; input: string }[]> =>
+    (await readFile(join(root, 'calls.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  return { request, adapter: new ClaudeCageAdapter(launcher), calls };
+}
+
+it.each(['', 'additional-account'])('refreshes the managed account and sends once with that login profile (%s)', async mode => {
+  const { request, adapter, calls } = await setup(mode);
+  expect(await (await adapter.start(request, () => {})).done).toMatchObject({ state: 'succeeded', text: '已确认摘要。' });
+  const operations = await calls();
+  const refresh = operations.filter(call => call.args[2] === 'claude-accounts.change');
+  expect(refresh).toHaveLength(1);
+  expect(JSON.parse(refresh[0].input)).toEqual({ action: 'refresh', id: 'a'.repeat(24) });
+  const sends = operations.filter(call => call.args.includes('-p'));
+  expect(sends).toHaveLength(1);
+  const args = sends[0].args;
+  expect(args[args.indexOf('cage-private-claude') + 1]).toBe('b'.repeat(24));
+  expect(args).toContain('--no-session-persistence');
+  expect(args).toContain('--strict-mcp-config');
+  expect(sends[0].input).toBe(request.run.prompt);
+  expect(operations.some(call => call.args.includes('projects.create'))).toBe(false);
+});
+
+it.each(['reserved', 'profile-changed', 'refresh-fails'])('does not send after %s and does not replay the refresh', async mode => {
+  const { request, adapter, calls } = await setup(mode);
+  await expect(adapter.start(request, () => {})).rejects.toThrow();
+  const operations = await calls();
+  expect(operations.filter(call => call.args[2] === 'claude-accounts.change')).toHaveLength(1);
+  expect(operations.some(call => call.args.includes('-p'))).toBe(false);
+});
+
+it('uses the same managed account for one greeting in an existing Cage project', async () => {
+  const { request, adapter, calls } = await setup();
+  expect(await adapter.greet(request.profile)).toBe('已确认摘要。');
+  const operations = await calls();
+  expect(operations.filter(call => call.args[1] === 'request').map(call => call.args.slice(2)))
+    .toEqual([['GET', '/api/mobile/cli/projects']]);
+  const sends = operations.filter(call => call.args.includes('-p'));
+  expect(sends).toHaveLength(1);
+  expect(sends[0].args[sends[0].args.indexOf('cage-private-claude') + 1]).toBe('b'.repeat(24));
+});
+
+it('reports the actual failed Claude result fields while hiding credentials and personal details', async () => {
+  const { request, adapter, calls } = await setup('error-details');
+  const result = await (await adapter.start(request, () => {})).done;
+  expect(result.state).toBe('failed');
+  expect(result.reason).toContain('error_during_execution');
+  expect(result.reason).toContain('HTTP 503');
+  expect(result.reason).toContain('Upstream connection failed');
+  for (const secret of ['private-secret', 'private-key', 'claude@example.invalid', 'C:/Users/Private', 'private.example', 'abc.def.secret']) {
+    expect(result.reason).not.toContain(secret);
+  }
+  expect(result.text).toBe('');
+  expect((await calls()).filter(call => call.args.includes('-p'))).toHaveLength(1);
+});
+
+it.each([
+  ['error-auth', 'needs_input', 'HTTP 401', 'Authentication failed'],
+  ['error-result', 'failed', 'success', 'Requested model is unavailable'],
+])('reports %s without dropping the returned explanation or sending again', async (mode, state, code, detail) => {
+  const { request, adapter, calls } = await setup(mode);
+  const result = await (await adapter.start(request, () => {})).done;
+  expect(result.state).toBe(state);
+  expect(result.reason).toContain(code);
+  expect(result.reason).toContain(detail);
+  expect((await calls()).filter(call => call.args.includes('-p'))).toHaveLength(1);
+});
+
+it('reads fresh official usage when Cage retains an old weekly cache timestamp', async () => {
+  const { request, adapter, calls } = await setup('live-ok');
+  expect(await (await adapter.start(request, () => {})).done).toMatchObject({ state: 'succeeded' });
+  const operations = await calls();
+  const checks = operations.filter(call => call.args[3] === 'python3');
+  expect(checks).toHaveLength(1);
+  expect(checks[0].args.slice(-2)).toEqual(['b'.repeat(24), createHash('sha256').update('claude@example.invalid\nfixture-org').digest('hex')]);
+  expect(checks[0].input).toBe('');
+  expect(operations.filter(call => call.args.includes('-p'))).toHaveLength(1);
+});
+
+it.each(['live-reserved', 'live-missing', 'live-identity'])('does not send when the live usage check reports %s', async mode => {
+  const { request, adapter, calls } = await setup(mode);
+  await expect(adapter.start(request, () => {})).rejects.toThrow();
+  const operations = await calls();
+  expect(operations.filter(call => call.args[3] === 'python3')).toHaveLength(1);
+  expect(operations.some(call => call.args.includes('-p'))).toBe(false);
+});
+
+it('retains fresh verified windows within the same run while the Cage cache stays old', async () => {
+  const { request, adapter, calls } = await setup('live-watch');
+  expect(await (await adapter.start(request, () => {})).done).toMatchObject({ state: 'succeeded' });
+  const operations = await calls();
+  expect(operations.filter(call => call.args[2] === 'claude-accounts.get')).toHaveLength(2);
+  expect(operations.filter(call => call.args[2] === 'claude-accounts.change')).toHaveLength(1);
+  expect(operations.filter(call => call.args[3] === 'python3')).toHaveLength(1);
+  expect(operations.filter(call => call.args.includes('-p'))).toHaveLength(1);
+}, 30000);
+
+it('monitors the sending account instead of switching to another ready account mid-request', async () => {
+  const { request, adapter, calls } = await setup('watch-account');
+  const result = await (await adapter.start(request, () => {})).done;
+  expect(result).toMatchObject({ state: 'needs_input', reason: '無法取得 Cage 額度，已停止呼叫。' });
+  const operations = await calls();
+  expect(operations.filter(call => call.args.includes('-p'))).toHaveLength(1);
+  expect(operations.filter(call => call.args[2] === 'claude-accounts.get')).toHaveLength(2);
+  expect(operations.filter(call => call.args[2] === 'claude-accounts.change')).toHaveLength(0);
+}, 30000);

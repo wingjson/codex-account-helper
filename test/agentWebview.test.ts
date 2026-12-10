@@ -38,6 +38,21 @@ describe('real collaboration form script',()=>{
   expect(messages.findLast(x=>x.type==='team_save')).toMatchObject({settings:{coordinator:{tool:'claude-cage',model:null},cageEditor:{tool:'antigravity',model:'neon',effort:'high'},executor:{tool:'codex',model:'gpt-6.1-sol'}}});
  });
 
+ it('saves a separate script executor while keeping the selected coding model',async()=>{
+  const {messages,element,deliver,change,state}=await setup();
+  element('tab-team').click();
+  const saved=state();
+  Object.assign(saved.paths,{grok:'C:/native/grok.exe'});
+  deliver(saved);
+  const selector=element('team-scriptExecutor-tool') as HTMLSelectElement;
+  expect(Array.from(selector.options, option=>option.value)).toEqual(['','codex','grok','antigravity','claude']);
+  change('team-scriptExecutor-tool','grok');
+  change('team-scriptExecutor-model','grok-fixture');
+  element('team-save').click();
+  expect(messages.findLast(message=>message.type==='team_save')).toMatchObject({settings:{
+   executor:{tool:'codex',model:'gpt-6.1-sol'},scriptExecutor:{tool:'grok',model:'grok-fixture'}
+  }});
+ });
  it('offers all native models and allows the tool default for the Antigravity Cage editor',async()=>{
   const {messages,element,deliver,change,state}=await setup();element('tab-team').click();
   const saved=state();Object.assign(saved.paths,{antigravity:'C:/native/agy.exe'});deliver(saved);

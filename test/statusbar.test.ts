@@ -7,6 +7,7 @@ const ports = vi.hoisted(() => ({
   create: vi.fn(),
   commands: new Map<string, () => unknown>(),
   pick: vi.fn(), recent: vi.fn(), openHistory: vi.fn(), setContext: vi.fn(),
+  refreshRegistration: vi.fn().mockResolvedValue(true),
 }));
 vi.mock("vscode", () => ({
   StatusBarAlignment: { Right: 2, Left: 1 },
@@ -52,6 +53,7 @@ vi.mock("../src/panel", () => ({
     dispose() {}
   },
 }));
+vi.mock("../src/agents/bootstrap", () => ({ createAgents: () => ({ client: { dispose() {} }, panel: {}, refreshRegistration: ports.refreshRegistration }) }));
 const updates = vi.hoisted(() => ({ ready: Promise.resolve(), check: vi.fn(), dispose: vi.fn() }));
 const watchUpdates = vi.hoisted(() => vi.fn());
 vi.mock("../src/officialUpdates", () => ({ watchOfficialUpdates: watchUpdates }));
@@ -72,6 +74,7 @@ it("状态栏在右侧显示当前额度，点击命令指向管理面板，刷�
   expect(ports.create).toHaveBeenCalledWith(2, 100);
   expect(ports.bar.text).toBe("$(pulse) 套餐待识别 · 5h 67% · 周 73%");
   expect(ports.bar.command).toBe("codexAccountHelper.open");
+  expect(ports.refreshRegistration).toHaveBeenCalledOnce();
   expect(ports.commands.has(ports.bar.command)).toBe(true);
   expect(watchUpdates).toHaveBeenCalledWith("C:/fixture-extension", expect.any(Function), expect.any(Function));
   await watchUpdates.mock.calls[0]![2](false);

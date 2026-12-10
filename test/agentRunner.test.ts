@@ -30,6 +30,19 @@ async function finished(runner:AgentRunner,taskId:string,runId:string){
 }
 afterEach(async()=>{for(const root of roots.splice(0))await rm(root,{recursive:true,force:true});});
 describe('owned collaboration tasks',()=>{
+ it('uses the separately saved script model and returns its output without replacing the executor', async () => {
+   const { runner, task, store, root, config, release } = await setup({hold:true});
+   const step = {taskId:task.id, stepKey:'script', role:'scriptExecutor' as const, prompt:'Run the project smoke test', scriptCommand:'npm test', expectedRevision:config.revision};
+   await expect(runner.runRole(step)).rejects.toThrow('尚未配置');
+   const binding = {tool:'claude' as const, model:'sonnet', effort:null, instructions:''};
+   const saved = await store.saveProjectConfig(root, {...config.settings, scriptExecutor:binding, tools:{...config.settings.tools, claude:process.execPath}}, config.revision);
+   const run = await runner.runRole({...step, expectedRevision:saved.revision});
+   expect(run.binding).toEqual(binding);
+   await runner.getRun(task.id, run.id);
+   release({state:'succeeded',text:'exit 0: smoke test passed',reason:''});
+   expect(await finished(runner,task.id,run.id)).toMatchObject({state:'succeeded',result:'exit 0: smoke test passed',artifactId:null});
+   expect((await store.getProjectConfig(root))?.settings.executor).toEqual(config.settings.executor);
+ });
  it('keeps an unlimited worker running beyond two hours and permits its subsequent review',async()=>{
   let now=Date.now();const {runner,task,release}=await setup({hold:true,runMinutes:0,taskMinutes:0,clock:()=>now});
   vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});

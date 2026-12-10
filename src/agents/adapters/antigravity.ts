@@ -5,7 +5,7 @@ import { record } from "../../models";
 import { localTimeContext } from "../localTimeContext";
 import { neonModelPattern } from "../contracts";
 import type { Capabilities, ToolProfile, WorkerAdapter, WorkerEvent, WorkerHandle, WorkerRequest, WorkerResult } from "../contracts";
-import { checkExecutable, diagnostic, event, field, jsonWorker, launch, stopProcess, type Launcher } from "./process";
+import { matchesScriptCommand, checkExecutable, diagnostic, event, field, jsonWorker, launch, stopProcess, type Launcher } from "./process";
 
 type Options = NonNullable<NewSessionResponse["configOptions"]>;
 
@@ -141,14 +141,16 @@ export class AntigravityAdapter implements WorkerAdapter {
 
   /** 运行或精确加载会话；输入已选角色及事件回调；返回可取消句柄；配置/认证/启动错误抛出，运行断连标记未知且禁止重发。 */
   async start(request: WorkerRequest, emit: (event: WorkerEvent) => void): Promise<WorkerHandle> {
-    if (request.run.role !== "executor") {return this.review(request, emit);}
+    if (request.run.role !== "executor" && request.run.role !== "scriptExecutor") {return this.review(request, emit);}
     let text = "", denied = false, cancelled = false, prompting = false;
     const opened = await this.open(request.profile, request.task.project.root, permission => {
       const kind = permission.toolCall.kind;
       const read = kind === "read" || kind === "search";
       // 原生命令请求没有 locations，使用本次进程的项目 cwd；文件编辑仍须有明确位置。
       const write = request.run.role === "executor" && (kind === "execute" || (["edit", "delete", "move"].includes(kind ?? "") && inside(permission, request.task.project.root)));
-      const selected = read || write ? permission.options.find(value => value.kind === "allow_once") : undefined;
+      const script = request.run.role === "scriptExecutor" && kind === "execute" && matchesScriptCommand(permission.toolCall.rawInput, request.run.scriptCommand)
+        && (!permission.toolCall.locations?.length || inside(permission, request.task.project.root));
+      const selected = read || write || script ? permission.options.find(value => value.kind === "allow_once") : undefined;
       if (!selected) {denied = true;}
       event(emit, "tool", `${kind ?? "unknown"}: ${permission.toolCall.title ?? "工具请求"}`);
       return { outcome: selected ? { outcome: "selected", optionId: selected.optionId } : { outcome: "cancelled" } };
@@ -169,7 +171,7 @@ export class AntigravityAdapter implements WorkerAdapter {
       const sessionId = request.resumeSession ?? ("sessionId" in session ? session.sessionId : null);
       if (typeof sessionId !== "string" || !sessionId) {throw new Error("Antigravity 未返回明确的会话 ID。");}
       event(emit, "session", sessionId);
-      let options = await this.select(connection, sessionId, session.configOptions ?? [], "mode", request.run.role === "executor" ? "default" : "plan");
+      let options = await this.select(connection, sessionId, session.configOptions ?? [], "mode", "default");
       if (request.run.binding.model) {options = await this.select(connection, sessionId, options, "model", request.run.binding.model);}
       if (request.run.binding.effort) {options = await this.select(connection, sessionId, options, "thought_level", request.run.binding.effort);}
       const model = option(options, "model")?.currentValue;

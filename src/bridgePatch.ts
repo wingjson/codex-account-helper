@@ -138,6 +138,26 @@ async function discoverySource(root: string, file: string): Promise<string> {
   }
 }
 
+/** Discover the Rspack API export and its trusted decoded-message receiver; inputs are one immutable asset/file/version; returns a patch or undefined for other assets; ambiguous or changed trust checks throw Error. */
+function discoverRspackBus(text: string, file: string, version: string): BridgePatch | undefined {
+  if (!/\/\d+\.[a-f0-9]+\.js$/.test(file) || !text.includes("__webpack_modules__") || !text.includes("acquireVsCodeApi()")) { return undefined; }
+  const bindings = [...text.matchAll(new RegExp("(?:let|const|var) (" + identifier + ")=acquireVsCodeApi\\(\\);(?=" +
+    identifier + "\\.d\\(" + identifier + ",\\{\\},\\{" + identifier + ":\\1\\}\\)\\})", "g"))];
+  const receivers = [...text.matchAll(new RegExp("(" + identifier + ")=(" + identifier + ")\\.message\\}return null==\\1\\|\\|\"object\"!=typeof \\1\\|\\|\"string\"!=typeof \\1\\.type\\?null:\\1\\}", "g"))];
+  const receiver = receivers[0];
+  const message = receiver?.[1], transfer = receiver?.[2];
+  const before = text.slice(Math.max(0, (receiver?.index ?? 0) - 2048), receiver?.index ?? 0);
+  const guards = [...before.matchAll(new RegExp("let (" + identifier + ")=(" + identifier + ")\\.location\\.origin,(" + identifier + ")=!1;if\\((" + identifier + ")\\.origin===\\1&&\\(\\3=!0\\),!\\3\\)return null;let (" + identifier + ")=\\4\\.data;", "g"))];
+  if (bindings.length !== 1 || receivers.length !== 1 || guards.at(-1)?.[5] !== message || !message || !transfer ||
+    !before.includes(".receive(" + message + ")") || !before.includes('"pending"===' + transfer + ".type)return null;")) {
+    throw new Error("官方 Codex " + version + " 的页面消息来源或分片校验无法唯一确认，未安装页面适配。");
+  }
+  const api = bindings[0]![1]!;
+  const anchor = receiver[0];
+  return { path: file, sha256: hash(text), anchor: bindings[0]![0], replacement: "let " + api + ";" + routeReporter(api) + ";",
+    additionalPatches: [{ anchor, replacement: anchor.replace("}return", '}if(' + message + '?.type==="codex-helper-probe"){globalThis.__codexHelperReportRoute?.(globalThis.__codexHelperLastRoute,' + message + '.requestId);return null}return') }] };
+}
+
 /** Build edits only when each known integration point occurs in exactly one place. Missing or ambiguous structures are errors. */
 async function discoverOfficialBridge(root: string, version: string): Promise<BridgePatch[]> {
   const hostSource = await discoverySource(root, "out/extension.js");
@@ -160,10 +180,17 @@ async function discoverOfficialBridge(root: string, version: string): Promise<Br
   const location = new RegExp("(function " + identifier + "\\(\\)\\{)return (" + identifier +
     "\\(" + identifier + "\\(\\),[\"\x60]useLocation\\(\\) may be used only in the context of a <Router> component\\.[\"\x60]\\)),(" +
     identifier + "\\.useContext\\(" + identifier + "\\)\\.location)\\}", "g");
-  const files = assets.filter(entry => entry.isFile() && /^app-initial-[a-f0-9]+\.js$/.test(entry.name))
+  const files = assets.filter(entry => entry.isFile() && /^(?:app-initial-[a-f0-9]+|\d+\.[a-f0-9]+)\.js$/.test(entry.name))
     .map(entry => assetDir + "/" + entry.name);
+  if (assets.some(entry => entry.name === "async" && entry.isDirectory())) {
+    const chunks = await readdir(join(root, assetDir, "async"), { withFileTypes: true });
+    files.push(...chunks.filter(entry => entry.isFile() && /^\d+\.[a-f0-9]+\.js$/.test(entry.name))
+      .map(entry => assetDir + "/async/" + entry.name));
+  }
   for (const file of files) {
     const text = await discoverySource(root, file);
+    const rspackBus = discoverRspackBus(text, file, version);
+    if (rspackBus) { buses.push(rspackBus); }
     if (text.includes("=acquireVsCodeApi()") && text.includes("deliverOrBufferMessage(")) {
       const bindings = [...text.matchAll(new RegExp("(?<![\\w$.])(" + identifier + ")=acquireVsCodeApi\\(\\)", "g"))];
       const deliveries = [...text.matchAll(receiver)];

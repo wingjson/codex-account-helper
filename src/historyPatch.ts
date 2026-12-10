@@ -90,6 +90,53 @@ function historyPage(original: string, header: NativeHistoryHeader): string {
     .replace(imports[0]![0], imports[0]![0] + `import{Header as ${alias}}from"./${header.file}";`);
 }
 
+/** Discover a unique Rspack new-panel page and reuse its verified native Header loader. */
+async function rspackHistory(root: string): Promise<{ page: string; next: string }> {
+  const assets = join(root, "webview", "assets");
+  const directory = join(assets, "async");
+  const files = (await readdir(directory, { withFileTypes: true }))
+    .filter(entry => entry.isFile() && /^\d+\.[a-f0-9]+\.js$/.test(entry.name));
+  const sources = await Promise.all(files.map(async entry => {
+    const page = "async/" + entry.name;
+    const text = await optionalText(join(root, ".codex-helper-backup", "webview", "assets", page))
+      ?? await readFile(join(assets, page), "utf8");
+    return { page, text };
+  }));
+  const pages = sources.filter(source => source.text.includes("NewThreadPanelPage:function"));
+  const headers = sources.filter(source => source.text.includes("Header:()=>")
+    && ["codex.recentTasksMenu.tooltip", "open-recent-tasks-menu", "Chat history"].every(marker => source.text.includes(marker)));
+  if (pages.length !== 1) {throw new Error("官方 Rspack 历史页面不唯一，未修改文件。");}
+  // Other entry points can bundle another copy of Header. Select only the
+  // chunk actually used by the native lazy loader, rather than the first copy.
+  const loadedHeaders: { chunk: string; module: string }[] = [];
+  for (const header of headers) {
+    const chunk = /__rspack_esm_ids=\[(\d+)\]/.exec(header.text)?.[1];
+    const module = new RegExp("(?:[,{])(" + binding + ")\\((" + binding + "),(" + binding + "),(" + binding + ")\\)\\{\\4\\.d\\(\\3,\\{Header:\\(\\)=>").exec(header.text)?.[1];
+    if (!chunk || !module) {continue;}
+    const loader = new RegExp("\\(0,(" + binding + ")\\._\\)\\(async\\(\\)=>\\(await (" + binding
+      + ")\\.e\\(" + chunk + "\\)\\.then\\(\\(\\)=>\\2\\(\"" + module + "\"\\)\\)\\)\\.Header,\\{propagateLoadError:!0\\}\\)");
+    if (sources.some(source => {
+      const match = loader.exec(source.text);
+      return match && source.text.includes(match[1] + "=" + match[2] + '("Bbed")');
+    })) {loadedHeaders.push({ chunk, module });}
+  }
+  if (loadedHeaders.length !== 1) {throw new Error("官方原生历史加载器无法唯一确认，未修改文件。");}
+  const { chunk, module } = loadedHeaders[0]!;
+  const { page, text } = pages[0]!;
+  if (text.includes(alias) || text.includes(").Header")) {throw new Error("历史页面存在未确认的页头，请保留原件备份。");}
+  const exports = [...text.matchAll(new RegExp("(" + binding + ")\\.d\\((" + binding + "),\\{\\},\\{NewThreadPanelPage:function\\(", "g"))];
+  const roots = [...text.matchAll(new RegExp('children:\\(0,(' + binding + ')\\.jsxs\\)\\("div",\\{className:"relative flex h-full flex-col",children:\\[(' + binding + '),(' + binding + ')\\]\\}\\)', "g"))];
+  if (exports.length !== 1 || roots.length !== 1) {throw new Error("官方 Rspack 新建页面结构已变化，未修改文件。");}
+  const require = exports[0]![1]!;
+  const [anchor, jsx, body, footer] = roots[0]!;
+  if (!text.includes(jsx + "=" + require + '("ABep")') || body === footer) {throw new Error("官方页面 JSX 绑定无法确认，未修改文件。");}
+  const declaration = "const " + alias + '=(0,' + require + '("Bbed")._)(async()=>(await ' + require
+    + ".e(" + chunk + ').then(()=>' + require + '("' + module + '"))).Header,{propagateLoadError:!0});';
+  const next = text.replace(exports[0]![0], declaration + exports[0]![0])
+    .replace(anchor, anchor.replace("children:[" + body + "," + footer + "]", "children:[(0," + jsx + ".jsx)(" + alias + ",{})," + body + "," + footer + "]"));
+  return { page, next };
+}
+
 /** 补回官方新建页的原生历史入口；输入当前官方扩展目录；返回是否写入；结构、备份或文件异常传播。 */
 export async function installOfficialHistory(officialRoot: string): Promise<boolean> {
   const pkg = record(JSON.parse(await readFile(join(officialRoot, "package.json"), "utf8")) as unknown);
@@ -103,15 +150,18 @@ export async function installOfficialHistory(officialRoot: string): Promise<bool
   const header = pages.length ? undefined : await optionalText(join(assets, "async/118527.a9c43be0f9.js"));
   const rspack = header !== undefined && createHash("sha256").update(header).digest("hex") ===
     "830e7c7698509f5a9b26c4870f5cf6c1b4f0fa15d7da2d71dcd282ce4457dd20";
-  if (!rspack && pages.length !== 1) {throw new Error("官方新建历史页面不唯一，未修改文件。");}
-  const page = rspack ? "async/154740.1bc16292e3.js" : pages[0]!;
+  const discovered = !rspack && pages.length === 0 ? await rspackHistory(officialRoot) : undefined;
+  if (!rspack && !discovered && pages.length !== 1) {throw new Error("官方新建历史页面不唯一，未修改文件。");}
+  const page = discovered?.page ?? (rspack ? "async/154740.1bc16292e3.js" : pages[0]!);
   const file = join(assets, page);
   const current = await readFile(file, "utf8");
   const backup = join(officialRoot, ".codex-helper-backup", "webview", "assets", page);
   const saved = await optionalText(backup);
   const original = saved ?? current;
   let next: string;
-  if (rspack) {
+  if (discovered) {
+    next = discovered.next;
+  } else if (rspack) {
     if (createHash("sha256").update(original).digest("hex") !== "7a4ffdc1ddaf3413b7babbe8faafc7f1ce17a08c8e7b6b77c8a374c2f87ba952") {
       throw new Error("官方新建页面与已验证版本不同，未修改文件。");
     }

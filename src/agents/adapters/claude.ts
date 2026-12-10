@@ -32,7 +32,7 @@ export class ClaudeAdapter implements WorkerAdapter {
   async start(request: WorkerRequest, emit: (event: WorkerEvent) => void): Promise<WorkerHandle> {
     const { binding, role } = request.run;
     if (binding.effort && !["low", "medium", "high", "xhigh", "max"].includes(binding.effort)) {throw new Error("Claude Code 不支持这个思考等级。");}
-    const tools = role === "executor" ? "Read,Grep,Glob,Edit,Write,Bash,PowerShell" : "Read,Grep,Glob";
+    const tools = role === "executor" ? "Read,Grep,Glob,Edit,Write,Bash,PowerShell" : role === "scriptExecutor" ? "Read,Grep,Glob,Bash,PowerShell" : "Read,Grep,Glob";
     const args = ["-p", "--output-format", "stream-json", "--verbose", "--tools", tools, "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--permission-mode", "dontAsk", "--permission-prompts", "none", "--allowedTools", tools, "--disallowedTools", "Agent,Task", "--append-system-prompt", "You are a delegated worker. Do not delegate or call the Codex team dispatcher. Stay within the task scope. Never commit, push, publish, or access credentials."];
     if (binding.model) {args.push("--model", binding.model);}
     if (binding.effort) {args.push("--effort", binding.effort);}
