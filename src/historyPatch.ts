@@ -1,3 +1,4 @@
+import { parse } from "acorn";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -90,18 +91,40 @@ function historyPage(original: string, header: NativeHistoryHeader): string {
     .replace(imports[0]![0], imports[0]![0] + `import{Header as ${alias}}from"./${header.file}";`);
 }
 
+/** Locate the module that owns the page export before checking its JSX import. */
+function pageFactory(source: string, offset: number): string {
+  const program = parse(source, { ecmaVersion: "latest", sourceType: "module" });
+  for (const statement of program.body) {
+    if (statement.type !== "ExportNamedDeclaration" || statement.declaration?.type !== "VariableDeclaration") {continue;}
+    for (const variable of statement.declaration.declarations) {
+      if (variable.id.type !== "Identifier" || variable.id.name !== "__webpack_modules__" || variable.init?.type !== "ObjectExpression") {continue;}
+      for (const property of variable.init.properties) {
+        if (property.type === "Property" && property.value.type === "FunctionExpression" && property.start <= offset && offset < property.end) {
+          return source.slice(property.start, property.end);
+        }
+      }
+    }
+  }
+  throw new Error("官方历史页面模块无法确认，未修改文件。");
+}
+
 /** Discover a unique Rspack new-panel page and reuse its verified native Header loader. */
 async function rspackHistory(root: string): Promise<{ page: string; next: string }> {
   const assets = join(root, "webview", "assets");
   const directory = join(assets, "async");
   const files = (await readdir(directory, { withFileTypes: true }))
     .filter(entry => entry.isFile() && /^\d+\.[a-f0-9]+\.js$/.test(entry.name));
-  const sources = await Promise.all(files.map(async entry => {
-    const page = "async/" + entry.name;
-    const text = await optionalText(join(root, ".codex-helper-backup", "webview", "assets", page))
-      ?? await readFile(join(assets, page), "utf8");
-    return { page, text };
-  }));
+  const sources: { page: string; text: string }[] = [];
+  // Large releases have more chunks than Windows can open simultaneously.
+  for (let offset = 0; offset < files.length; offset += 16) {
+    const batch = await Promise.all(files.slice(offset, offset + 16).map(async entry => {
+      const page = "async/" + entry.name;
+      const text = await optionalText(join(root, ".codex-helper-backup", "webview", "assets", page))
+        ?? await readFile(join(assets, page), "utf8");
+      return { page, text };
+    }));
+    sources.push(...batch.filter(({ text }) => text.includes("NewThreadPanelPage:function") || text.includes("Header:()=>") || text.includes(").Header")));
+  }
   const pages = sources.filter(source => source.text.includes("NewThreadPanelPage:function"));
   const headers = sources.filter(source => source.text.includes("Header:()=>")
     && ["codex.recentTasksMenu.tooltip", "open-recent-tasks-menu", "Chat history"].every(marker => source.text.includes(marker)));
@@ -129,7 +152,12 @@ async function rspackHistory(root: string): Promise<{ page: string; next: string
   if (exports.length !== 1 || roots.length !== 1) {throw new Error("官方 Rspack 新建页面结构已变化，未修改文件。");}
   const require = exports[0]![1]!;
   const [anchor, jsx, body, footer] = roots[0]!;
-  if (!text.includes(jsx + "=" + require + '("ABep")') || body === footer) {throw new Error("官方页面 JSX 绑定无法确认，未修改文件。");}
+  const factory = pageFactory(text, exports[0]!.index);
+  const imports = [...factory.matchAll(/(?<![\w$.])([\w$]+)=([\w$]+)\("[\w$]+"\)/g)]
+    .filter(match => match[1] === jsx && match[2] === require);
+  if (imports.length !== 1 || !factory.includes(anchor) || !factory.includes("(0," + jsx + ".jsx)(") || body === footer) {
+    throw new Error("官方页面 JSX 绑定无法确认，未修改文件。");
+  }
   const declaration = "const " + alias + '=(0,' + require + '("Bbed")._)(async()=>(await ' + require
     + ".e(" + chunk + ').then(()=>' + require + '("' + module + '"))).Header,{propagateLoadError:!0});';
   const next = text.replace(exports[0]![0], declaration + exports[0]![0])

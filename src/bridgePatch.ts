@@ -1,3 +1,4 @@
+import { tokenizer } from "acorn";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile, readdir, realpath, writeFile, mkdir, rename, rm } from "node:fs/promises";
 import { join, dirname } from "node:path";
@@ -203,7 +204,17 @@ async function discoverOfficialBridge(root: string, version: string): Promise<Br
         replacement: routeReporter(api),
         additionalPatches: [{ anchor, replacement: withRouteProbe(anchor, message!) }] });
     }
-    for (const [anchor, start, guard, lookup] of text.matchAll(location)) {
+    const candidates = [...text.matchAll(location)];
+    if (!candidates.length) {continue;}
+    // Guest dashboards may embed another complete router inside a string.
+    const positions = new Set(candidates.map(candidate => candidate.index));
+    const functions = new Set<number>();
+    for (const token of tokenizer(text, { ecmaVersion: "latest", sourceType: "module" })) {
+      if (positions.has(token.start) && token.type.keyword === "function") {functions.add(token.start);}
+    }
+    for (const match of candidates) {
+      if (!functions.has(match.index)) {continue;}
+      const [anchor, start, guard, lookup] = match;
       routers.push({ path: file, sha256: hash(text), anchor,
         replacement: start! + guard! + ";let location=" + lookup! +
           ";queueMicrotask(()=>globalThis.__codexHelperReportRoute?.(location.pathname));return location;}" });

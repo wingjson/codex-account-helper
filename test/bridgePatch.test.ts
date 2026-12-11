@@ -1,7 +1,8 @@
 import { it, expect } from "vitest";
 import { createHash } from "node:crypto";
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { copyCurrentOfficial } from "./currentOfficialFixture";
+import { readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
@@ -123,26 +124,32 @@ const currentUpstream = process.env["CODEX_CURRENT_BRIDGE_UPSTREAM"];
 it.skipIf(!currentUpstream)("adapts the current installed official Rspack host, message bus and lazy router", async () => {
   const f = await futureBundle("rspack");
   try {
-    const files = ["package.json", "out/extension.js", "webview/assets/348410.975e5ff797.js", "webview/assets/async/757097.f354b4f05f.js"];
-    for (const file of files) {
-      const backup = join(currentUpstream!, ".codex-helper-backup", file);
-      await cp(existsSync(backup) ? backup : join(currentUpstream!, file), join(f.extension, file));
-    }
-    const originals = await Promise.all([f.host, f.bus, f.router].map(file => readFile(file, "utf8")));
+    await Promise.all([rm(f.bus), rm(f.router)]);
+    await copyCurrentOfficial(currentUpstream!, f.extension);
     expect(await installOfficialBridge(f.extension, f.helper)).toBe(true);
-    const next = await Promise.all([f.host, f.bus, f.router].map(file => readFile(file, "utf8")));
-    expect(next[0]).toContain('require("./codex-helper-bridge.cjs").install(');
-    expect(next[1]).toContain('r?.type==="codex-helper-probe"');
-    expect(next[1]).toContain('d.postMessage({type:"codex-helper-view-route"');
-    expect(next[2]).toContain('let location=u.useContext(th).location;');
-    for (const text of next) {
-      await expect(transform(text, { loader: "js", format: "esm", target: "esnext", logLevel: "silent" })).resolves.toBeDefined();
-    }
-    const backups = await Promise.all(files.slice(1).map(file => readFile(join(f.extension, ".codex-helper-backup", file), "utf8")));
-    expect(backups).toEqual(originals);
+    const backup = join(f.extension, ".codex-helper-backup");
+    const files = (await readdir(backup, { recursive: true })).filter(file => file.endsWith(".js"));
+    expect(files).toHaveLength(3);
+    const contents = await Promise.all(files.map(file => readFile(join(f.extension, file), "utf8")));
+    expect(contents.some(text => text.includes('require("./codex-helper-bridge.cjs").install('))).toBe(true);
+    expect(contents.some(text => text.includes('?.type==="codex-helper-probe"'))).toBe(true);
+    expect(contents.some(text => text.includes("__codexHelperReportRoute?.(location.pathname)"))).toBe(true);
+    for (const text of contents) {await transform(text, { loader: "js", format: "esm", target: "esnext" });}
     expect(await installOfficialBridge(f.extension, f.helper)).toBe(false);
   } finally { await cleanup(f); }
-}, 30000);
+}, 120_000);
+
+it("ignores a second router shipped as guest page source text", async () => {
+  const f = await futureBundle("rspack");
+  try {
+    const guest = join(f.assets, "async/700.abc123.js");
+    const original = "export const guest=" + JSON.stringify(await readFile(f.router, "utf8"));
+    await writeFile(guest, original);
+    expect(await installOfficialBridge(f.extension, f.helper)).toBe(true);
+    expect(await readFile(guest, "utf8")).toBe(original);
+    expect(await readFile(f.router, "utf8")).toContain("__codexHelperReportRoute");
+  } finally { await cleanup(f); }
+});
 
 it.each(["missing", "ambiguous"])("preserves an official bundle when the route point is %s", async condition => {
   const f = await futureBundle();

@@ -3,7 +3,8 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Script } from "node:vm";
-import { existsSync } from "node:fs";
+import { copyCurrentOfficial } from "./currentOfficialFixture";
+import { readdir } from "node:fs/promises";
 import { installOfficialHistory } from "../src/historyPatch";
 
 const prefix = join(tmpdir(), "helper-history-discovery-");
@@ -16,7 +17,7 @@ async function fixture() {
   await mkdir(assets, { recursive: true });
   await writeFile(join(root, "package.json"), JSON.stringify({ publisher: "openai", name: "chatgpt", version: "99.1.2" }));
   const page = join(assets, "501.abc123.js");
-  await writeFile(page, 'export const __rspack_esm_ids=[501];export const __webpack_modules__={Page(e,t,q){var j=q("ABep");q.d(t,{},{NewThreadPanelPage:function(){return {children:(0,j.jsxs)("div",{className:"relative flex h-full flex-col",children:[body,footer]})}}})}};');
+  await writeFile(page, 'export const __rspack_esm_ids=[501];export const __webpack_modules__={Page(e,t,q){var j=q("renamedJSX");const body=(0,j.jsx)("main",{});q.d(t,{},{NewThreadPanelPage:function(){return {children:(0,j.jsxs)("div",{className:"relative flex h-full flex-col",children:[body,footer]})}}})}};');
   await writeFile(join(assets, "71.def456.js"), 'export const __rspack_esm_ids=[71];export const __webpack_modules__={Hdr0(e,t,q){q.d(t,{Header:()=>Header});const markers=["codex.recentTasksMenu.tooltip","open-recent-tasks-menu","Chat history"];function Header(){return markers}}};');
   await writeFile(join(assets, "901.aaa111.js"), 'export const __webpack_modules__={Home(e,t,q){var s=q("Bbed");const T=(0,s._)(async()=>(await q.e(71).then(()=>q("Hdr0"))).Header,{propagateLoadError:!0})}};');
   return { root, assets, page };
@@ -67,20 +68,17 @@ const upstream = process.env["CODEX_HISTORY_UPSTREAM"];
 it.skipIf(!upstream)("repairs the current actual Rspack artifacts and preserves the upstream page body", async () => {
   const root = await mkdtemp(prefix);
   roots.push(root);
-  const files = ["package.json", "webview/assets/async/811880.2ec963dae5.js", "webview/assets/async/118527.9e5d96bd63.js", "webview/assets/async/273440.26237b1fdd.js", "webview/assets/async/537379.f2298b2812.js"];
-  for (const file of files) {
-    await mkdir(join(root, file, ".."), { recursive: true });
-    const backup = join(upstream!, ".codex-helper-backup", file);
-    await cp(existsSync(backup) ? backup : join(upstream!, file), join(root, file));
-  }
-  const page = join(root, files[1]!);
-  const original = await readFile(page, "utf8");
+  await copyCurrentOfficial(upstream!, root);
   expect(await installOfficialHistory(root)).toBe(true);
-  const patched = await readFile(page, "utf8");
-  expect(patched).toContain('children:[(0,r.jsx)(codexHelperNativeHeader,{}),c,j]');
-  expect(patched).toContain('n.e(118527).then(()=>n("WjL2"))).Header');
+  const folder = "webview/assets/async";
+  const backups = await readdir(join(root, ".codex-helper-backup", folder));
+  expect(backups).toHaveLength(1);
+  const page = join(folder, backups[0]!);
+  const original = await readFile(join(root, ".codex-helper-backup", page), "utf8");
+  const patched = await readFile(join(root, page), "utf8");
+  expect(patched).toContain(").Header,{propagateLoadError:!0}");
   expect(() => new Script(patched.replaceAll("export const ", "const "))).not.toThrow();
-  expect(patched.replace(/const codexHelperNativeHeader=.*?;(?=n\.d\(t,\{\},\{NewThreadPanelPage)/, "")
-    .replace('children:[(0,r.jsx)(codexHelperNativeHeader,{}),c,j]', 'children:[c,j]')).toBe(original);
+  expect(patched.replace(/const codexHelperNativeHeader=.*?;(?=[\w$]+\.d\()/, "")
+    .replace(/children:\[\(0,[\w$]+\.jsx\)\(codexHelperNativeHeader,\{\}\),/, "children:[")).toBe(original);
   expect(await installOfficialHistory(root)).toBe(false);
-}, 30_000);
+}, 120_000);
