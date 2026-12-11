@@ -76,9 +76,7 @@ it("状态栏在右侧显示当前额度，点击命令指向管理面板，刷�
   expect(ports.bar.command).toBe("codexAccountHelper.open");
   expect(ports.refreshRegistration).toHaveBeenCalledOnce();
   expect(ports.commands.has(ports.bar.command)).toBe(true);
-  expect(watchUpdates).toHaveBeenCalledWith("C:/fixture-extension", expect.any(Function), expect.any(Function));
-  await watchUpdates.mock.calls[0]![2](false);
-  expect(ports.setContext).toHaveBeenCalledWith("setContext", "codexAccountHelper.nativeHistory", false);
+  expect(watchUpdates).toHaveBeenCalledWith("C:/fixture-extension", expect.any(Function));
   ports.recent.mockResolvedValue([{ id: "picked", title: "历史任务" }]);
   ports.pick.mockResolvedValueOnce(undefined).mockResolvedValueOnce({ id: "picked" });
   await ports.commands.get("codexAccountHelper.history")?.();

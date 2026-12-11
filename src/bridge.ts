@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import { setTimeout as delay } from "node:timers/promises";
 import { relative, resolve } from "node:path";
 import { normalizeNativePath } from "./utils/nativePaths";
+import { installOfficialBridge } from "./bridgePatch";
 import { record } from "./models";
 import { codexHome } from "./sessions";
 import { waitForNativeCodexSessionReady } from "./services/codexNativeSessionStatus";
@@ -54,16 +55,22 @@ export async function codexInUse(): Promise<boolean> {
   }
   return value["inUse"];
 }
-/** 读取本窗口实际页面路由；无输入；返回经过验证的元数据；桥接缺失或协议不符抛中文错误。 */
-export async function bridgeViews(): Promise<BridgeView[]> {
+/** 读取本窗口实际页面路由；repairIfMissing 仅用于手动切号时检查并安装缺失的适配；返回经过验证的元数据；桥接缺失或协议不符抛中文错误。 */
+export async function bridgeViews(repairIfMissing = false): Promise<BridgeView[]> {
   if (
     !(await vscode.commands.getCommands(true)).includes(
       "codexAccountHelper.bridge",
     )
   ) {
-    throw new Error(
-      "当前窗口尚未连接 Codex 侧边栏。请执行“AI账号助手：修复历史入口与页面适配”；显示安装成功后再重载窗口。",
-    );
+    if (!repairIfMissing) {throw new Error("当前窗口尚未连接 Codex 侧边栏。");}
+    const official = vscode.extensions.getExtension("openai.chatgpt");
+    const helper = vscode.extensions.getExtension("local-tools.codex-account-helper");
+    if (!official || !helper) {throw new Error("请在当前窗口启用 Codex 和 AI账号助手。");}
+    await installOfficialBridge(official.extensionPath, helper.extensionPath);
+    if (!official.isActive) {await official.activate();}
+    if (!(await vscode.commands.getCommands(true)).includes("codexAccountHelper.bridge")) {
+      throw new Error("侧边栏适配文件已就绪。请重载当前窗口，让 Codex 加载适配。");
+    }
   }
   const value = record(
     await vscode.commands.executeCommand<unknown>("codexAccountHelper.bridge", {

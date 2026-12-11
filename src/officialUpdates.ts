@@ -17,8 +17,7 @@ export interface OfficialUpdateWatcher {
 }
 
 /** 启动官方页面自动检查；输入助手目录与状态通知回调；返回检查器；自动失败通知，手动 check 的文件/结构错误传播。 */
-export function watchOfficialUpdates(helperRoot: string, notice: (message: string) => void,
-  nativeHistory?: (available: boolean) => PromiseLike<unknown>): OfficialUpdateWatcher {
+export function watchOfficialUpdates(helperRoot: string, notice: (message: string) => void): OfficialUpdateWatcher {
   let disposed = false;
   let pending = Promise.resolve();
   /** 串行检查此刻启用的官方扩展；无参数；完成返回 void；结构及文件错误由调用方处理。 */
@@ -28,8 +27,6 @@ export function watchOfficialUpdates(helperRoot: string, notice: (message: strin
       const official = vscode.extensions.getExtension("openai.chatgpt");
       if (!official) {return;}
       const history = await installOfficialHistory(official.extensionPath).then(changed => ({ changed }), (error: unknown) => ({ error }));
-      if (disposed || vscode.extensions.getExtension("openai.chatgpt")?.extensionPath !== official.extensionPath) {return;}
-      await nativeHistory?.(!("error" in history));
       if (disposed || vscode.extensions.getExtension("openai.chatgpt")?.extensionPath !== official.extensionPath) {return;}
       // 更新后的旧窗口沿用当前已安装助手的适配文件，不能把它覆盖回旧版本。
       const activeHelperRoot = vscode.extensions.getExtension("local-tools.codex-account-helper")?.extensionPath ?? helperRoot;

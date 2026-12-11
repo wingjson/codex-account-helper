@@ -112,14 +112,11 @@ it("serializes manual repair with update checks and resolves the target when eac
 it("reports an automatic failure without failing activation and can retry later", async () => {
   ports.history.mockRejectedValueOnce(new Error("page structure changed"));
   const notice = vi.fn();
-  const nativeHistory = vi.fn(async (_available: boolean) => {});
-  const watcher = watchOfficialUpdates("C:/helper", notice, nativeHistory);
+  const watcher = watchOfficialUpdates("C:/helper", notice);
   await expect(watcher.ready).resolves.toBeUndefined();
   expect(notice).toHaveBeenCalledWith(expect.stringContaining("page structure changed"));
   expect(ports.bridge).toHaveBeenCalledOnce();
-  expect(nativeHistory).toHaveBeenLastCalledWith(false);
   await watcher.check();
-  expect(nativeHistory).toHaveBeenLastCalledWith(true);
   expect(ports.bridge).toHaveBeenCalledTimes(2);
   watcher.dispose();
 });

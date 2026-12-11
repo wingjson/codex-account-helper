@@ -512,7 +512,7 @@ export class Runtime implements vscode.Disposable {
       // 明确关闭自动恢复时仍沿用手动换登录、由用户重载的行为。
       if (settings().autoResume && !force) {
         stage = "读取原窗口页面";
-        await bridgeViews();
+        await bridgeViews(expectedId === undefined);
       }
       // 在改登录之前保存原任务，不能在错误凭据写入后才尝试收集。
       if ((settings().autoResume || force) && (force || (await this.views.inUse()))) {

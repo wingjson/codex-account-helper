@@ -41,7 +41,7 @@ The first turn is accepted before naming and activating the new page, then the o
 
 - Windows x64; VS Code 1.101+; Node.js 22.13+ for collaboration and development.
 - After official Codex updates, the helper checks sidebar registration, webview messaging, and routing. A compatible adapter takes effect after the normal VS Code window reload. If an integration point cannot be verified, the helper reports the failure and preserves the current login and pages.
-- If the native history control on the new chat page cannot be recognized, the editor title bar offers a history button for recent local conversations in the current workspace.
+- The VS Code editor and sidebar title bars provide a local history button. A manual account switch checks for and installs a missing sidebar adapter.
 - Local CLIs retain their existing installation and authentication. Tool paths can be selected in the collaboration panel.
 - Windows sharing a VS Code profile and Codex home share the local account login. Each window keeps its own page recovery records.
 - Third-party CLIs, official extension binaries, credentials and conversation history are not included.

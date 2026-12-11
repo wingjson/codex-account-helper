@@ -21,8 +21,7 @@ export async function activate(
   runtime = new Runtime(context, agents.client, message => log.info(message));
   const panel = new Panel(runtime, context.extensionUri, agents.panel);
   const officialUpdates = watchOfficialUpdates(context.extensionUri.fsPath,
-    message => { log.info(message); runtime?.notice(message); },
-    available => vscode.commands.executeCommand("setContext", "codexAccountHelper.nativeHistory", available));
+    message => { log.info(message); runtime?.notice(message); });
   context.subscriptions.push({ dispose: () => agents.client.dispose() });
   context.subscriptions.push(runtime, panel, officialUpdates);
   const command = (

@@ -2,7 +2,7 @@
   "name": "codex-account-helper",
   "displayName": "AI账号助手",
   "description": "AI account assistant with configurable coordination, execution, reviews and account recovery for VS Code.",
-  "version": "1.5.9-pre.80",
+  "version": "1.5.9-pre.81",
   "publisher": "local-tools",
   "license": "MIT",
   "engines": {
@@ -65,10 +65,17 @@
       }
     ],
     "menus": {
+      "view/title": [
+        {
+          "command": "codexAccountHelper.history",
+          "when": "view == chatgpt.sidebarView || view == chatgpt.sidebarSecondaryView",
+          "group": "navigation"
+        }
+      ],
       "editor/title": [
         {
           "command": "codexAccountHelper.history",
-          "when": "activeCustomEditorId == chatgpt.conversationEditor && !codexAccountHelper.nativeHistory",
+          "when": "activeCustomEditorId == chatgpt.conversationEditor",
           "group": "navigation"
         }
       ]
