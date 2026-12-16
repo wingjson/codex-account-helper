@@ -188,8 +188,15 @@ async function discoverOfficialBridge(root: string, version: string): Promise<Br
     files.push(...chunks.filter(entry => entry.isFile() && /^\d+\.[a-f0-9]+\.js$/.test(entry.name))
       .map(entry => assetDir + "/async/" + entry.name));
   }
-  for (const file of files) {
-    const text = await discoverySource(root, file);
+  // Scan all chunks for ambiguity, but only parse possible bus and router files.
+  // Bound open handles as in the native history scan.
+  const sources: { file: string; text: string }[] = [];
+  for (let offset = 0; offset < files.length; offset += 16) {
+    const batch = await Promise.all(files.slice(offset, offset + 16).map(async file =>
+      ({ file, text: await discoverySource(root, file) })));
+    sources.push(...batch.filter(({ text }) => text.includes("acquireVsCodeApi()") || text.includes("useLocation() may be used only")));
+  }
+  for (const { file, text } of sources) {
     const rspackBus = discoverRspackBus(text, file, version);
     if (rspackBus) { buses.push(rspackBus); }
     if (text.includes("=acquireVsCodeApi()") && text.includes("deliverOrBufferMessage(")) {

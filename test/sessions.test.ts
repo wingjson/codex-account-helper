@@ -37,6 +37,59 @@ it("keeps the workspace history visible even after forty newer conversations in 
   }
 });
 
+it("lists named chats in activity order without worker rows or handoff prompts", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "helper-named-history-"));
+  const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
+  const db = new DatabaseSync(join(directory, "state_5.sqlite"));
+  const id = (n: number) => `11111111-2222-3333-4444-${String(n).padStart(12, "0")}`;
+  const title = "2026-01-09 续接 1 · 整理示例数据";
+  const prompt = `接续原 Codex 对话 ${id(2)} 的任务。这是全新对话，携带用户引文和交接摘要。\n不该出现在列表里的内容`;
+  try {
+    vi.stubEnv("CODEX_HOME", directory);
+    db.exec("CREATE TABLE threads(id TEXT PRIMARY KEY, cwd TEXT, title TEXT, name TEXT, archived INTEGER, updated_at INTEGER, recency_at_ms INTEGER, source TEXT, thread_source TEXT)");
+    const insert = db.prepare("INSERT INTO threads VALUES(?,?,?,?,0,?,?,?,?)");
+    insert.run(id(1), directory, prompt, title, 2, 200000, "vscode", null);
+    insert.run(id(2), directory, "第一条消息", "整理示例数据", 300, 100000, "vscode", "user");
+    insert.run(id(3), directory, "旧会话\n附加内容", "  ", 80, null, "cli", null);
+    insert.run(id(4), directory, "", null, 500, null, '{"subagent":{"thread_spawn":{}}}', null);
+    insert.run(id(5), directory, "后台审查", "审查", 500, null, "vscode", "guardian_review");
+    insert.run(id(6), directory, "后台命令", null, 500, null, "exec", "user");
+    insert.run(id(7), directory, "第一条消息", "整理示例数据", 500, null, "subagent", "subagent");
+    insert.run(id(8), directory, prompt, null, 50, null, "vscode", "user");
+    insert.run(id(9), directory, "", null, 40, null, "vscode", "user");
+    expect(await recentSessions()).toEqual([
+      { id: id(1), title },
+      { id: id(2), title: "整理示例数据" },
+      { id: id(3), title: "旧会话" },
+      { id: id(8), title: "续接对话", description: expect.stringMatching(/\d{2}:\d{2}/) },
+      { id: id(9), title: "未命名对话", description: expect.stringMatching(/\d{2}:\d{2}/) },
+    ]);
+  } finally {
+    vi.unstubAllEnvs(); db.close(); await rm(directory, {recursive: true, force: true});
+  }
+});
+
+it("distinguishes repeated names and keeps older chats searchable beyond the restore picker limit", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "helper-duplicate-history-"));
+  const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
+  const db = new DatabaseSync(join(directory, "state_5.sqlite"));
+  try {
+    vi.stubEnv("CODEX_HOME", directory);
+    db.exec("CREATE TABLE threads(id TEXT PRIMARY KEY, cwd TEXT, title TEXT, name TEXT, archived INTEGER, updated_at INTEGER)");
+    const insert = db.prepare("INSERT INTO threads VALUES(?,?,?,?,0,?)");
+    for (let i = 0; i < 51; i++) {
+      insert.run(`11111111-2222-3333-4444-${String(i).padStart(12, "0")}`, directory, "", "同名任务", 1700000000 + Math.floor(i / 2));
+    }
+    const chats = await recentSessions();
+    expect(chats).toHaveLength(51);
+    expect(chats.every(chat => chat.title === "同名任务" && chat.description)).toBe(true);
+    expect(new Set(chats.map(chat => chat.description)).size).toBe(51);
+    expect(await recentSessions(40)).toHaveLength(40);
+  } finally {
+    vi.unstubAllEnvs(); db.close(); await rm(directory, {recursive: true, force: true});
+  }
+});
+
 it("checks the window again after loading instead of waiting forty seconds on the unavailable legacy channel", async () => {
   const id = "11111111-2222-3333-4444-555555555555";
   windowPorts.nativeReady.mockClear();

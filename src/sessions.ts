@@ -74,9 +74,45 @@ export async function discoverSessionIds(): Promise<string[]> {
     ),
   ];
 }
-/** 供用户首次手动绑定原任务；无输入；返回当前目录最近 40 个可选会话；数据库错误传播。 */
-export async function recentSessions(): Promise<
-  { id: string; title: string }[]
+
+/** 按当前库拥有的列读取主对话。兼容只有首条消息和更新时间的旧库，查询错误向上传播。 */
+function historyRows(db: Database): Iterable<unknown> {
+  const columns = new Set(db.prepare("PRAGMA table_info(threads)").all().map(row => record(row)?.["name"]));
+  const name = columns.has("name") ? "name" : "NULL";
+  const filters = ["archived = 0"];
+  if (columns.has("source")) {
+    filters.push("source IS NOT 'exec' AND COALESCE(source, '') NOT LIKE '%subagent%'");
+  }
+  if (columns.has("thread_source")) {
+    filters.push("COALESCE(thread_source, '') NOT IN ('subagent', 'guardian_review')");
+  }
+  // 元数据更新也会改 updated_at，优先使用对话本身的最近活动时间。
+  const times = ["recency_at_ms", "recency_at", "updated_at_ms", "updated_at"]
+    .filter(key => columns.has(key))
+    .map(key => key.endsWith("_ms") ? key : key + " * 1000");
+  const activity = times.length ? `COALESCE(${times.join(", ")}, 0)` : "0";
+  return db.prepare(`SELECT id, cwd, ${name} AS name, substr(title, 1, 161) AS title,
+    ${activity} AS active_ms FROM threads
+    WHERE ${filters.join(" AND ")} ORDER BY active_ms DESC, id DESC`).iterate();
+}
+
+/** 优先使用官方名称，旧库退回首行。没有可读标题时返回占位名并要求显示时间，不抛异常。 */
+function historyTitle(name: unknown, firstMessage: unknown) {
+  for (const value of [name, firstMessage]) {
+    if (typeof value !== "string") {continue;}
+    const text = value.trim().split(/\r?\n/, 1)[0];
+    if (!text || SESSION.test(text)) {continue;}
+    if (/^接续原 Codex 对话 [a-f0-9-]+ 的任务/i.test(text)) {
+      return { title: "续接对话", unnamed: true };
+    }
+    return { title: text.length > 160 ? text.slice(0, 160) + "…" : text, unnamed: false };
+  }
+  return { title: "未命名对话", unnamed: true };
+}
+
+/** 读取工作区内未归档的主对话；limit 限制返回条数，默认全部。无记录返回空数组，数据库错误传播。 */
+export async function recentSessions(limit = Infinity): Promise<
+  { id: string; title: string; description?: string }[]
 > {
   const home = codexHome();
   const names = (await readdir(home).catch((error: NodeJS.ErrnoException) => {
@@ -91,21 +127,35 @@ export async function recentSessions(): Promise<
   const db = new sqlite.DatabaseSync(join(home, names[0]), { readOnly: true });
   try {
     const roots = (vscode.workspace.workspaceFolders ?? []).map(folder => resolve(normalizeNativePath(folder.uri.fsPath)));
-    const rows = db.prepare("SELECT id, cwd, title FROM threads WHERE archived = 0 ORDER BY updated_at DESC").iterate();
-    const choices: { id: string; title: string }[] = [];
-    for (const value of rows) {
+    const choices = [];
+    const counts = new Map<string, number>();
+    for (const value of historyRows(db)) {
+      if (choices.length >= limit) {break;}
       const row = record(value);
-      const id = row?.["id"], cwd = row?.["cwd"], title = row?.["title"];
+      const id = row?.["id"], cwd = row?.["cwd"];
       if (typeof id !== "string" || !SESSION.test(id) || typeof cwd !== "string") {continue;}
       const directory = resolve(normalizeNativePath(cwd));
       if (roots.length && !roots.some(root => {
         const child = relative(root, directory);
         return child !== ".." && !child.startsWith(".." + sep) && !isAbsolute(child);
       })) {continue;}
-      choices.push({ id, title: typeof title === "string" && title.trim() ? title : id });
-      if (choices.length === 40) {break;}
+      const { title, unnamed } = historyTitle(row?.["name"], row?.["title"]);
+      choices.push({ id, title, active: row?.["active_ms"], unnamed });
+      counts.set(title, (counts.get(title) ?? 0) + 1);
     }
-    return choices;
+    const clock = new Intl.DateTimeFormat("zh-CN", {
+      year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+    });
+    const seen = new Map<string, number>();
+    return choices.map(({ id, title, active, unnamed }) => {
+      if (!unnamed && counts.get(title) === 1) {return { id, title };}
+      const date = typeof active === "number" && active > 0 ? new Date(active) : undefined;
+      const time = date && Number.isFinite(date.getTime()) ? clock.format(date).replaceAll("/", "-") : "时间未知";
+      const key = title + "\n" + time;
+      const index = (seen.get(key) ?? 0) + 1;
+      seen.set(key, index);
+      return { id, title, description: index === 1 ? time : `${time} · ${index}` };
+    });
   } finally {
     db.close();
   }

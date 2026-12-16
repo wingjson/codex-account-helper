@@ -91,7 +91,7 @@ function historyPage(original: string, header: NativeHistoryHeader): string {
     .replace(imports[0]![0], imports[0]![0] + `import{Header as ${alias}}from"./${header.file}";`);
 }
 
-/** Locate the module that owns the page export before checking its JSX import. */
+/** Locate the factory that owns the page export or a lazy loader before checking its imports. */
 function pageFactory(source: string, offset: number): string {
   const program = parse(source, { ecmaVersion: "latest", sourceType: "module" });
   for (const statement of program.body) {
@@ -136,11 +136,18 @@ async function rspackHistory(root: string): Promise<{ page: string; next: string
     const chunk = /__rspack_esm_ids=\[(\d+)\]/.exec(header.text)?.[1];
     const module = new RegExp("(?:[,{])(" + binding + ")\\((" + binding + "),(" + binding + "),(" + binding + ")\\)\\{\\4\\.d\\(\\3,\\{Header:\\(\\)=>").exec(header.text)?.[1];
     if (!chunk || !module) {continue;}
-    const loader = new RegExp("\\(0,(" + binding + ")\\._\\)\\(async\\(\\)=>\\(await (" + binding
-      + ")\\.e\\(" + chunk + "\\)\\.then\\(\\(\\)=>\\2\\(\"" + module + "\"\\)\\)\\)\\.Header,\\{propagateLoadError:!0\\}\\)");
+    // The bundler emits both (0,s._)(...) and s._(...). The binding must
+    // belong to this factory, even when another module reuses its local name.
+    const loader = new RegExp("(?:\\(0,(" + binding + ")\\._\\)|(?<![\\w$.])(" + binding + ")\\._)"
+      + "\\(async\\(\\)=>\\(await (" + binding + ")\\.e\\(" + chunk + "\\)\\.then\\(\\(\\)=>\\3\\(\""
+      + module.replaceAll("$", "\\$") + "\"\\)\\)\\)\\.Header,\\{propagateLoadError:!0\\}\\)");
     if (sources.some(source => {
+      if (!source.text.includes(").Header,{propagateLoadError:!0}")) {return false;}
       const match = loader.exec(source.text);
-      return match && source.text.includes(match[1] + "=" + match[2] + '("Bbed")');
+      if (!match) {return false;}
+      const factory = pageFactory(source.text, match.index);
+      return [...factory.matchAll(/(?<![\w$.])([\w$]+)=([\w$]+)\("Bbed"\)/g)]
+        .some(item => item[1] === (match[1] ?? match[2]) && item[2] === match[3]);
     })) {loadedHeaders.push({ chunk, module });}
   }
   if (loadedHeaders.length !== 1) {throw new Error("官方原生历史加载器无法唯一确认，未修改文件。");}

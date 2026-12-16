@@ -149,10 +149,7 @@ export class WindowViews {
     if (manual && !saved.items.length) {
       let items = await currentViews();
       if (!items.length) {
-        const choices = (await recentSessions()).map((item) => ({
-          id: item.id,
-          label: item.title,
-        }));
+        const choices = (await recentSessions(40)).map(({ title, ...item }) => ({ ...item, label: title }));
         const picked = choices.length
           ? await vscode.window.showQuickPick(choices, {
               canPickMany: true,

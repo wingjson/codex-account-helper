@@ -44,6 +44,19 @@ it("discovers changed chunk names and bindings, preserves originals and is idemp
   expect(await readFile(f.page, "utf8")).toBe(next + "/* foreign edit */");
 });
 
+it("recognizes a direct lazy call with the import bound inside the same home module", async () => {
+  const f = await fixture();
+  const file = join(f.assets, "901.aaa111.js");
+  const source = (await readFile(file, "utf8")).replace("(0,s._)", "s._");
+  await writeFile(file, source.replace('var s=q("Bbed");', 'var s=q("other");')
+    .replace("Home(e,t,q)", 'Other(e,t,q){var s=q("Bbed")},Home(e,t,q)'));
+  await expect(installOfficialHistory(f.root)).rejects.toThrow(/加载器/);
+  await writeFile(file, source);
+  expect(await installOfficialHistory(f.root)).toBe(true);
+  expect(await readFile(f.page, "utf8")).toContain('q.e(71).then(()=>q("Hdr0"))).Header');
+  expect(await installOfficialHistory(f.root)).toBe(false);
+});
+
 it.each(["page", "header", "loader", "layout", "partial"])("refuses ambiguous or changed %s without writing the page", async kind => {
   const f = await fixture();
   if (kind === "page") {await cp(f.page, join(f.assets, "502.aaa222.js"));}
