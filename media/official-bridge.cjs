@@ -19,6 +19,7 @@ exports.install = (provider, vscode, context, verifyProvider = false) => {
   const mounted = new WeakSet();
   const original = provider.handleMessage;
   const originalResolve = provider.resolveCustomEditor;
+  const originalRegister = provider.registerClientCoordinationForWebview;
   const contextRequests = new Map();
   const freshThreads = new Map();
   let contextProvider;
@@ -295,6 +296,35 @@ exports.install = (provider, vscode, context, verifyProvider = false) => {
       }
     });
   }
+  if (typeof originalRegister === "function") {
+    provider.registerClientCoordinationForWebview = function (panel, startup, ...rest) {
+      const result = originalRegister.call(this, panel, startup, ...rest);
+      // VS Code 重载时会恢复隐藏的聊天标签，但可能直到显示时才加载网页。
+      // 只接入已识别的官方计时器，保留它的就绪判断、超时时长和报错。
+      if (this.editorPanels.get(panel)?.isChat !== true || typeof panel.visible !== "boolean" ||
+          typeof panel.onDidChangeViewState !== "function" || startup?.disposed !== false ||
+          !Object.hasOwn(startup, "timeout") || startup.timeout != null ||
+          !["start", "dispose", "onTimeout", "handleStartupPhase"].every(key => typeof startup[key] === "function")) return result;
+      const { start, dispose, onTimeout } = startup;
+      let listener;
+      const sync = () => {
+        if (panel.visible) start.call(startup);
+        else if (startup.timeout != null) {
+          clearTimeout(startup.timeout);
+          startup.timeout = undefined;
+        }
+      };
+      // 由官方写入 HTML 后首次调用 start，不能在注册期间提前计时。
+      startup.start = () => {
+        if (listener || startup.disposed) return;
+        listener = panel.onDidChangeViewState(sync);
+        sync();
+      };
+      startup.dispose = () => { listener?.dispose(); return dispose.call(startup); };
+      startup.onTimeout = details => { listener?.dispose(); return onTimeout.call(startup, details); };
+      return result;
+    };
+  }
   if (typeof originalResolve === "function") {
     provider.resolveCustomEditor = async function (document, panel, token) {
       // 官方先异步读取摘要，稍后才注册关闭监听；在此期间关闭会留下已失效面板。
@@ -527,6 +557,7 @@ exports.install = (provider, vscode, context, verifyProvider = false) => {
       for (const pending of waiters.values()) pending.finish(undefined);
       provider.handleMessage = original;
       if (originalResolve) provider.resolveCustomEditor = originalResolve;
+      if (originalRegister) provider.registerClientCoordinationForWebview = originalRegister;
     },
   });
 };
