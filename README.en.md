@@ -41,7 +41,7 @@ The first turn is accepted before naming and activating the new page, then the o
 
 - Windows x64; VS Code 1.101+; Node.js 22.13+ for collaboration and development.
 - After official Codex updates, the helper checks sidebar registration, webview messaging, and routing. A compatible adapter takes effect after the normal VS Code window reload. If an integration point cannot be verified, the helper reports the failure and preserves the current login and pages.
-- Press `Ctrl+Shift+P` and select “Codex：打开本地对话历史” or use the history button in the editor or sidebar title bar. Search all unarchived conversations in the current workspace by their Codex names, including handoff numbers. Matching names show the last activity time. Background tasks are hidden.
+- Press `Ctrl+Shift+P` and select “Codex：打开本地对话历史” or use the history button in the editor or sidebar title bar. Search unarchived chats across all local projects by name or date. The most recently active chats appear first. Each title keeps its handoff date and number, followed by the last activity time (e.g. `15m · 2026-01-09 10:30:00`). Background tasks stay hidden. Manual task recovery still filters by the current workspace.
 - A manual account switch checks for and installs a missing sidebar adapter.
 - Local CLIs retain their existing installation and authentication. Tool paths can be selected in the collaboration panel.
 - Windows sharing a VS Code profile and Codex home share the local account login. Each window keeps its own page recovery records.

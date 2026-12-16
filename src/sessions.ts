@@ -87,32 +87,43 @@ function historyRows(db: Database): Iterable<unknown> {
     filters.push("COALESCE(thread_source, '') NOT IN ('subagent', 'guardian_review')");
   }
   // 元数据更新也会改 updated_at，优先使用对话本身的最近活动时间。
-  const times = ["recency_at_ms", "recency_at", "updated_at_ms", "updated_at"]
+  const times = ["recency_at_ms", "recency_at", "updated_at_ms", "updated_at", "created_at_ms", "created_at"]
     .filter(key => columns.has(key))
-    .map(key => key.endsWith("_ms") ? key : key + " * 1000");
+    .map(key => "NULLIF(" + key + ", 0)" + (key.endsWith("_ms") ? "" : " * 1000"));
   const activity = times.length ? `COALESCE(${times.join(", ")}, 0)` : "0";
   return db.prepare(`SELECT id, cwd, ${name} AS name, substr(title, 1, 161) AS title,
     ${activity} AS active_ms FROM threads
     WHERE ${filters.join(" AND ")} ORDER BY active_ms DESC, id DESC`).iterate();
 }
 
-/** 优先使用官方名称，旧库退回首行。没有可读标题时返回占位名并要求显示时间，不抛异常。 */
-function historyTitle(name: unknown, firstMessage: unknown) {
+/** 优先使用官方名称，旧库退回首行。没有可读标题时返回占位名，不抛异常。 */
+function historyTitle(name: unknown, firstMessage: unknown): string {
   for (const value of [name, firstMessage]) {
     if (typeof value !== "string") {continue;}
     const text = value.trim().split(/\r?\n/, 1)[0];
     if (!text || SESSION.test(text)) {continue;}
     if (/^接续原 Codex 对话 [a-f0-9-]+ 的任务/i.test(text)) {
-      return { title: "续接对话", unnamed: true };
+      return "续接对话";
     }
-    return { title: text.length > 160 ? text.slice(0, 160) + "…" : text, unnamed: false };
+    return text.length > 160 ? text.slice(0, 160) + "…" : text;
   }
-  return { title: "未命名对话", unnamed: true };
+  return "未命名对话";
 }
 
-/** 读取工作区内未归档的主对话；limit 限制返回条数，默认全部。无记录返回空数组，数据库错误传播。 */
-export async function recentSessions(limit = Infinity): Promise<
-  { id: string; title: string; description?: string }[]
+/** 将活动时间与打开列表时的时间（毫秒）比较，用本地时钟显示精确时间。无效值显示未知，不抛异常。 */
+function historyTime(active: unknown, now: number, clock: Intl.DateTimeFormat): string {
+  if (typeof active !== "number" || active <= 0 || !Number.isFinite(new Date(active).getTime())) {return "时间未知";}
+  const stamp = clock.format(active).replaceAll("/", "-");
+  if (active > now) {return stamp;}
+  const minutes = Math.floor((now - active) / 60000);
+  const age = minutes < 1 ? "刚刚" : minutes < 60 ? `${minutes}m`
+    : minutes < 1440 ? `${Math.floor(minutes / 60)}h` : `${Math.floor(minutes / 1440)}d`;
+  return `${age} · ${stamp}`;
+}
+
+/** 历史浏览跨项目，恢复任务限定当前工作区。按最近活动排序，limit 默认不限，数据库错误传播。 */
+export async function recentSessions(scope: "all" | "workspace", limit = Infinity): Promise<
+  { id: string; title: string; description: string }[]
 > {
   const home = codexHome();
   const names = (await readdir(home).catch((error: NodeJS.ErrnoException) => {
@@ -126,9 +137,14 @@ export async function recentSessions(limit = Infinity): Promise<
   }
   const db = new sqlite.DatabaseSync(join(home, names[0]), { readOnly: true });
   try {
-    const roots = (vscode.workspace.workspaceFolders ?? []).map(folder => resolve(normalizeNativePath(folder.uri.fsPath)));
+    const roots = scope === "all" ? [] : (vscode.workspace.workspaceFolders ?? [])
+      .map(folder => resolve(normalizeNativePath(folder.uri.fsPath)));
+    const clock = new Intl.DateTimeFormat("zh-CN", {
+      year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+    });
+    const now = Date.now();
+    const seen = new Map<string, number>();
     const choices = [];
-    const counts = new Map<string, number>();
     for (const value of historyRows(db)) {
       if (choices.length >= limit) {break;}
       const row = record(value);
@@ -139,23 +155,14 @@ export async function recentSessions(limit = Infinity): Promise<
         const child = relative(root, directory);
         return child !== ".." && !child.startsWith(".." + sep) && !isAbsolute(child);
       })) {continue;}
-      const { title, unnamed } = historyTitle(row?.["name"], row?.["title"]);
-      choices.push({ id, title, active: row?.["active_ms"], unnamed });
-      counts.set(title, (counts.get(title) ?? 0) + 1);
-    }
-    const clock = new Intl.DateTimeFormat("zh-CN", {
-      year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
-    });
-    const seen = new Map<string, number>();
-    return choices.map(({ id, title, active, unnamed }) => {
-      if (!unnamed && counts.get(title) === 1) {return { id, title };}
-      const date = typeof active === "number" && active > 0 ? new Date(active) : undefined;
-      const time = date && Number.isFinite(date.getTime()) ? clock.format(date).replaceAll("/", "-") : "时间未知";
+      const title = historyTitle(row?.["name"], row?.["title"]);
+      const time = historyTime(row?.["active_ms"], now, clock);
       const key = title + "\n" + time;
       const index = (seen.get(key) ?? 0) + 1;
       seen.set(key, index);
-      return { id, title, description: index === 1 ? time : `${time} · ${index}` };
-    });
+      choices.push({ id, title, description: index === 1 ? time : `${time} · ${index}` });
+    }
+    return choices;
   } finally {
     db.close();
   }

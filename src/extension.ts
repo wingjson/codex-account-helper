@@ -56,13 +56,13 @@ export async function activate(
   }));
   command("open", () => panel.show());
   command("history", async () => {
-    const choices = (await recentSessions()).map(({ title, ...item }) => ({ ...item, label: title }));
+    const choices = (await recentSessions("all")).map(({ title, ...item }) => ({ ...item, label: title }));
     if (!choices.length) {
-      await vscode.window.showInformationMessage("当前工作区没有最近的本地 Codex 对话。");
+      await vscode.window.showInformationMessage("没有未归档的本地 Codex 对话。");
       return;
     }
     const choice = await vscode.window.showQuickPick(choices, {
-      placeHolder: "按对话名或日期搜索本地历史", matchOnDescription: true,
+      placeHolder: "按对话名或日期搜索所有项目（最近活动在前）", matchOnDescription: true,
     });
     if (choice) {await openHistoryEditor(choice.id, vscode.window.tabGroups.activeTabGroup.viewColumn);}
   });

@@ -193,7 +193,7 @@ it("无已保存页面时手动恢复允许选择原任务，不静默返回", a
     "window-c",
   );
   expect(await views.restore(true)).toBe(1);
-  expect(ports.recent).toHaveBeenCalledWith(40);
+  expect(ports.recent).toHaveBeenCalledWith("workspace", 40);
   expect(ports.open).toHaveBeenCalledWith("chosen", expect.anything());
 });
 

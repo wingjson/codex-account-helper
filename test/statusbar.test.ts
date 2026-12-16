@@ -77,11 +77,12 @@ it("状态栏在右侧显示当前额度，点击命令指向管理面板，刷�
   expect(ports.refreshRegistration).toHaveBeenCalledOnce();
   expect(ports.commands.has(ports.bar.command)).toBe(true);
   expect(watchUpdates).toHaveBeenCalledWith("C:/fixture-extension", expect.any(Function));
-  ports.recent.mockResolvedValue([{ id: "picked", title: "历史任务", description: "2026-01-09 10:30:00" }]);
+  ports.recent.mockResolvedValue([{ id: "picked", title: "历史任务", description: "15m · 2026-01-09 10:30:00" }]);
   ports.pick.mockResolvedValueOnce(undefined).mockResolvedValueOnce({ id: "picked" });
   await ports.commands.get("codexAccountHelper.history")?.();
+  expect(ports.recent).toHaveBeenCalledWith("all");
   expect(ports.pick).toHaveBeenCalledWith(
-    [{ id: "picked", label: "历史任务", description: "2026-01-09 10:30:00" }],
+    [{ id: "picked", label: "历史任务", description: "15m · 2026-01-09 10:30:00" }],
     expect.objectContaining({ matchOnDescription: true }),
   );
   expect(ports.openHistory).not.toHaveBeenCalled();

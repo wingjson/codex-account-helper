@@ -16,7 +16,7 @@ vi.mock("../src/services/codexNativeSessionStatus", () => ({
 import { readSessionState, recentSessions, sessionReady, sessionTitle } from "../src/sessions";
 import * as vscode from "vscode";
 
-it("keeps the workspace history visible even after forty newer conversations in another project", async () => {
+it("includes other workspaces in history but keeps recovery scoped even after forty newer conversations elsewhere", async () => {
   const directory = await mkdtemp(join(tmpdir(), "helper-history-"));
   const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
   const db = new DatabaseSync(join(directory, "state_5.sqlite"));
@@ -31,7 +31,11 @@ it("keeps the workspace history visible even after forty newer conversations in 
     insert.run(id, join(root, "child"), "kept", 0, 0);
     insert.run(id, root, "archived", 1, 200);
     for (let i = 1; i <= 41; i++) {insert.run(id, root + "-other", "other", 0, i);}
-    expect(await recentSessions()).toEqual([{ id, title: "kept" }]);
+    expect(await recentSessions("workspace", 40)).toEqual([{ id, title: "kept", description: "时间未知" }]);
+    const history = await recentSessions("all");
+    expect(history).toHaveLength(42);
+    expect(history[0]?.title).toBe("other");
+    expect(history.at(-1)?.title).toBe("kept");
   } finally {
     roots.mockRestore(); vi.unstubAllEnvs(); db.close(); await rm(directory, { recursive: true, force: true });
   }
@@ -57,15 +61,43 @@ it("lists named chats in activity order without worker rows or handoff prompts",
     insert.run(id(7), directory, "第一条消息", "整理示例数据", 500, null, "subagent", "subagent");
     insert.run(id(8), directory, prompt, null, 50, null, "vscode", "user");
     insert.run(id(9), directory, "", null, 40, null, "vscode", "user");
-    expect(await recentSessions()).toEqual([
-      { id: id(1), title },
-      { id: id(2), title: "整理示例数据" },
-      { id: id(3), title: "旧会话" },
+    expect(await recentSessions("all")).toEqual([
+      { id: id(1), title, description: expect.stringMatching(/\d{2}:\d{2}/) },
+      { id: id(2), title: "整理示例数据", description: expect.stringMatching(/\d{2}:\d{2}/) },
+      { id: id(3), title: "旧会话", description: expect.stringMatching(/\d{2}:\d{2}/) },
       { id: id(8), title: "续接对话", description: expect.stringMatching(/\d{2}:\d{2}/) },
       { id: id(9), title: "未命名对话", description: expect.stringMatching(/\d{2}:\d{2}/) },
     ]);
   } finally {
     vi.unstubAllEnvs(); db.close(); await rm(directory, {recursive: true, force: true});
+  }
+});
+
+it("sorts by the activity shown after each title, independent of handoff dates and metadata edits", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "helper-activity-"));
+  const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
+  const db = new DatabaseSync(join(directory, "state_5.sqlite"));
+  const now = new Date(2026, 0, 10, 15, 0, 0).getTime();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  const id = (n: number) => `11111111-2222-3333-4444-${String(n).padStart(12, "0")}`;
+  try {
+    vi.stubEnv("CODEX_HOME", directory);
+    db.exec(`CREATE TABLE threads(id TEXT PRIMARY KEY, cwd TEXT, title TEXT, archived INTEGER,
+      recency_at_ms INTEGER, recency_at INTEGER, updated_at_ms INTEGER, created_at INTEGER)`);
+    const insert = db.prepare("INSERT INTO threads VALUES(?,?,?,0,?,?,?,?)");
+    insert.run(id(1), directory, "2026-01-10 续接 1 · 上午任务", 0, now / 1000 - 10800, now, null);
+    insert.run(id(2), directory, "早期任务", null, null, 0, now / 1000 - 86400);
+    insert.run(id(3), directory, "2026-01-08 续接 3 · 下午任务", now - 900000, null, null, null);
+    insert.run(id(4), directory, "最新任务", null, null, now - 1000, null);
+    const chats = await recentSessions("all");
+    expect(chats.map(chat => [chat.id, chat.description])).toEqual([
+      [id(4), "刚刚 · 2026-01-10 14:59:59"],
+      [id(3), "15m · 2026-01-10 14:45:00"],
+      [id(1), "3h · 2026-01-10 12:00:00"],
+      [id(2), "1d · 2026-01-09 15:00:00"],
+    ]);
+  } finally {
+    clock.mockRestore(); vi.unstubAllEnvs(); db.close(); await rm(directory, {recursive: true, force: true});
   }
 });
 
@@ -80,11 +112,11 @@ it("distinguishes repeated names and keeps older chats searchable beyond the res
     for (let i = 0; i < 51; i++) {
       insert.run(`11111111-2222-3333-4444-${String(i).padStart(12, "0")}`, directory, "", "同名任务", 1700000000 + Math.floor(i / 2));
     }
-    const chats = await recentSessions();
+    const chats = await recentSessions("all");
     expect(chats).toHaveLength(51);
     expect(chats.every(chat => chat.title === "同名任务" && chat.description)).toBe(true);
     expect(new Set(chats.map(chat => chat.description)).size).toBe(51);
-    expect(await recentSessions(40)).toHaveLength(40);
+    expect(await recentSessions("workspace", 40)).toHaveLength(40);
   } finally {
     vi.unstubAllEnvs(); db.close(); await rm(directory, {recursive: true, force: true});
   }
