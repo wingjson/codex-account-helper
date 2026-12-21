@@ -16,10 +16,24 @@ try {
   }
   Add-Type -TypeDefinition @'
 using System;
+using System.IO;
 using System.Text;
 using System.Runtime.InteropServices;
 public static class AntigravityKeyring {
-    const string Target = "gemini:antigravity";
+    // Pin the slot for both the comparison and the write. A migrated legacy slot may still exist.
+    static readonly string Target = LoginTarget();
+    // No arguments. Return the native slot for this user. Only a missing marker means legacy mode.
+    // Propagate access and I/O errors instead of silently writing to the wrong slot.
+    static string LoginTarget() {
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (String.IsNullOrEmpty(home)) throw new IOException("User profile unavailable");
+        var marker = Path.Combine(home, ".gemini", "antigravity-unified-session");
+        try {
+            if ((File.GetAttributes(marker) & FileAttributes.Directory) != 0) throw new IOException("Invalid session marker");
+            return "gemini:antigravity-unified";
+        } catch (FileNotFoundException) { return "gemini:antigravity"; }
+          catch (DirectoryNotFoundException) { return "gemini:antigravity"; }
+    }
     [DllImport("advapi32.dll", EntryPoint="CredReadW", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern bool CredRead(string target, int type, int flags, out IntPtr value);
     [DllImport("advapi32.dll", EntryPoint="CredWriteW", CharSet=CharSet.Unicode, SetLastError=true)]
