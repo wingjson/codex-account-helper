@@ -10,7 +10,7 @@ import { cageAccount, cageAccountAllowance, cageStreamReachedReserve, type CageA
 import type { Capabilities, ToolProfile, WorkerAdapter, WorkerEvent, WorkerHandle, WorkerRequest, WorkerResult } from "../contracts";
 import { checkExecutable, diagnostic, event, field, jsonWorker, launch, metadata, stopProcess, type Launcher } from "./process";
 
-const models = ["haiku", "sonnet", "opus"];
+const models = ["haiku", "sonnet", "opus", "claude-opus-5-6"];
 const efforts = ["low", "medium", "high", "xhigh", "max"];
 const startMarker = "CAGE_CLAUDE_JSONL_V1";
 // Cage's guest helper already validates the official get_usage control response (zero model turns).
@@ -213,7 +213,7 @@ export class ClaudeCageAdapter implements WorkerAdapter {
     const { run, profile } = request;
     const { model, effort } = run.binding;
     if (run.role === "executor" || request.resumeSession || !hasChinese(run.prompt) || run.prompt !== traditionalCageText(run.prompt)) { throw new Error("Claude Cage 僅接受一次性的繁體中文文字審查。"); }
-    if (model && !models.includes(model)) { throw new Error("Claude Cage 請使用預設模型或選擇 Haiku、Sonnet、Opus。"); }
+    if (model && !models.includes(model)) { throw new Error("Claude Cage 請使用預設模型或從清單選擇：" + models.join("、") + "。"); }
     if (effort && !efforts.includes(effort)) { throw new Error("Claude Cage 不支援這個思考強度。"); }
     if (!await this.isOnline(profile)) { throw new Error("無法確認原本的台灣出口，已擋下請求。"); }
     const account = await this.checkQuota(profile);

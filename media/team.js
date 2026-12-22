@@ -48,7 +48,10 @@
     if (selected && (legacyNeon || suffixEffort)) byId(`team-${role}-model`).value = selected.id;
     options.replaceChildren();
     const browse = element("option", "", "选择模型…"); browse.value = ""; options.append(browse);
-    for (const entry of models) { const option = element("option", "", entry.id); option.value = entry.id; options.append(option); }
+    for (const entry of models) {
+      const label = tool === "claude-cage" ? entry.id.replace(/^claude-opus-(\d+)-(\d+)$/, "Claude Opus $1.$2") : entry.id;
+      const option = element("option", "", label); option.value = entry.id; options.append(option);
+    }
     options.value = "";
     options.disabled = !models.length;
     effort.replaceChildren(); const defaultOption = element("option", "", "沿用工具默认"); defaultOption.value = ""; effort.append(defaultOption);

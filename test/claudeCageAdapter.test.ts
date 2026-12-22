@@ -48,6 +48,27 @@ it.each(['', 'additional-account'])('refreshes the managed account and sends onc
   expect(operations.some(call => call.args.includes('projects.create'))).toBe(false);
 });
 
+it('offers Opus 5.6 alongside opus and forwards the chosen version and effort unchanged', async () => {
+  const { request, adapter, calls } = await setup();
+  const model = 'claude-opus-5-6';
+  const options = await adapter.probe(request.profile);
+  expect(options.models.map(entry => entry.id)).toEqual(expect.arrayContaining(['haiku', 'sonnet', 'opus', model]));
+  request.run.role = 'planReviewer2';
+  request.run.binding.model = model;
+  request.run.binding.effort = 'medium';
+  expect(await (await adapter.start(request, () => {})).done).toMatchObject({ state: 'succeeded' });
+  const sends = (await calls()).filter(call => call.args.includes('-p'));
+  expect(sends).toHaveLength(1);
+  expect(sends[0].args.slice(-4)).toEqual(['--model', model, '--effort', 'medium']);
+});
+
+it('rejects an unknown Cage model before contacting the guest', async () => {
+  const { request, adapter, calls } = await setup();
+  request.run.binding.model = 'claude-opus-unknown';
+  await expect(adapter.start(request, () => {})).rejects.toThrow('模型');
+  await expect(calls()).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
 it.each(['reserved', 'profile-changed', 'refresh-fails'])('does not send after %s and does not replay the refresh', async mode => {
   const { request, adapter, calls } = await setup(mode);
   await expect(adapter.start(request, () => {})).rejects.toThrow();
