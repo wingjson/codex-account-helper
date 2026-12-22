@@ -9,6 +9,7 @@ const ports = vi.hoisted(() => ({
   refreshResets: vi.fn(),
   refreshLogin: vi.fn(),
   exportAccounts: vi.fn(),
+  deleteAccount: vi.fn(),
   antigravityCapture: vi.fn(),
   antigravityAdd: vi.fn(),
   antigravitySwitch: vi.fn(),
@@ -73,6 +74,7 @@ it("面板中文可读，排序与时间设置传到宿主，拒绝越界时间"
     refreshResets: ports.refreshResets,
     refreshLogin: ports.refreshLogin,
     exportAccounts: ports.exportAccounts,
+    deleteAccount: ports.deleteAccount,
     antigravity: {view: async () => ({accounts: []}), refresh: ports.antigravityCapture, add: ports.antigravityAdd, switchAccount: ports.antigravitySwitch},
     switchAccount: ports.switchAccount,
     useReset: ports.useReset,
@@ -110,6 +112,11 @@ it("面板中文可读，排序与时间设置传到宿主，拒绝越界时间"
       handle({ type: "setting", key: "currentRefreshSeconds", value }),
     ).rejects.toThrow();
   const selected = "a".repeat(64);
+  for (const type of ["delete", "antigravity_delete"]) {
+    await expect(handle({type, id: "../invalid"})).rejects.toThrow("标识");
+    await handle({type, id: selected, email: "forged", confirmed: true});
+  }
+  expect(ports.deleteAccount.mock.calls).toEqual([["codex", selected], ["antigravity", selected]]);
   await handle({ type: "switch", id: selected, force: true });
   expect(ports.switchAccount).toHaveBeenLastCalledWith(selected, undefined, true);
   await handle({ type: "switch", id: selected });

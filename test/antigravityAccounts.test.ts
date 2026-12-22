@@ -19,7 +19,11 @@ afterEach(async () => {await rm(directory, { recursive: true, force: true });});
 
 function setup() {
   const secrets = new Map<string, string>();
-  const context = { secrets: { get: async (key: string) => secrets.get(key), store: async (key: string, value: string) => {secrets.set(key, value);} } } as unknown as vscode.ExtensionContext;
+  const context = { secrets: {
+    get: async (key: string) => secrets.get(key),
+    store: async (key: string, value: string) => {secrets.set(key, value);},
+    delete: async (key: string) => {secrets.delete(key);},
+  } } as unknown as vscode.ExtensionContext;
   let raw: string | null = a;
   const native = {
     read: vi.fn(async () => raw),
@@ -44,6 +48,47 @@ it("saves independent accounts without putting credentials in the public state",
   expect(secrets.size).toBe(2);
   expect(JSON.stringify(view)).not.toMatch(/fixture-access|fixture-refresh|writer_id|token/);
   expect(await readFile(join(directory, "antigravity-accounts.json"), "utf8")).not.toContain("fixture-refresh");
+});
+
+it("removes the selected Antigravity snapshot offline without touching the native login or another account", async () => {
+  const {manager, secrets, set, get, native, createWindow} = setup();
+  await manager.refresh(); set(b); await manager.refresh();
+  const id = antigravityIdentity(a).id;
+  native.status.mockClear(); native.read.mockClear();
+  await manager.deleteAccount(id);
+  expect((await createWindow().view()).accounts.map(item => item.id)).toEqual([antigravityIdentity(b).id]);
+  expect([...secrets.values()]).toEqual([b]);
+  await expect(manager.deleteAccount(id)).rejects.toThrow("不存在");
+  expect(native.status).not.toHaveBeenCalled();
+  expect(native.read).not.toHaveBeenCalled();
+  expect(native.signOut).not.toHaveBeenCalled();
+  expect(native.exchange).not.toHaveBeenCalled();
+  expect(native.reload).not.toHaveBeenCalled();
+  expect(get()).toBe(b);
+});
+
+it("clears the saved current card without restoring it on refresh or affecting official sign-in", async () => {
+  const {manager, secrets, set, get, createWindow} = setup();
+  await manager.refresh(); set(b); await manager.refresh();
+  await manager.deleteAccount(antigravityIdentity(b).id);
+  expect((await manager.view()).currentId).toBeUndefined();
+  await manager.refresh(true);
+  await createWindow().refreshSavedCurrent();
+  expect(get()).toBe(b);
+  expect([...secrets.values()]).toEqual([a]);
+  await manager.deleteAccount(antigravityIdentity(a).id);
+  expect((await manager.view()).accounts).toEqual([]);
+  expect(secrets.size).toBe(0);
+});
+
+it("protects a pending switch target even when deletion comes from another window", async () => {
+  const {manager, set, secrets, createWindow} = setup();
+  await manager.refresh(); set(b); await manager.refresh();
+  const id = antigravityIdentity(a).id;
+  await manager.switchAccount(id);
+  await expect(createWindow().deleteAccount(id)).rejects.toThrow("切换");
+  expect((await manager.view()).pendingId).toBe(id);
+  expect(secrets.size).toBe(2);
 });
 
 it("hides legacy subscription dates and keeps cached quotas through a native read failure", async () => {

@@ -14,6 +14,22 @@ export interface LocalState {
   /** 本次切号提交时间。 */ switchedAt?: number;
 }
 
+/** 调用方持有账号锁。删除指定安全存储键并执行索引更新，失败时尝试恢复原凭据。无返回，存储错误传播。 */
+export async function deleteSavedCredential(
+  secrets: vscode.SecretStorage, key: string, updateIndex: () => Promise<void>,
+): Promise<void> {
+  const saved = await secrets.get(key);
+  if (saved === undefined) {return updateIndex();}
+  await secrets.delete(key);
+  try {
+    await updateIndex();
+  } catch (error) {
+    try {await secrets.store(key, saved);}
+    catch {throw new Error("账号列表更新失败，凭据也未能恢复，请重新导入或保存该账号。");}
+    throw error;
+  }
+}
+
 export class Store {
   readonly directory: string;
   /** 输入当前扩展上下文；隔离账号库目录；无返回；不抛约定异常。 */
@@ -48,6 +64,19 @@ export class Store {
       accounts.splice(position, 0, account);
       return { ...state, accounts };
     });
+  }
+  /** 按导入、切号的加锁顺序删除指定 ID 的本地 Codex 账号。无返回，账号不存在或存储失败时抛错。 */
+  async deleteAccount(id: string): Promise<void> {
+    await withLock(this.directory, `credential-${id}`, () => withLock(this.directory, "switch", async () => {
+      if (!(await this.state()).accounts.some(item => item.id === id)) {throw new Error("账号已不存在，请刷新列表。");}
+      await deleteSavedCredential(this.context.secrets, `account.${id}`, () =>
+        this.update(state => ({
+          ...state,
+          activeId: state.activeId === id ? undefined : state.activeId,
+          accounts: state.accounts.filter(item => item.id !== id),
+        })),
+      );
+    }));
   }
   /** 串行更新本机索引；输入纯元数据更新函数；返回 void；传播读写错误。 */
   async update(

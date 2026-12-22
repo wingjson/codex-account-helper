@@ -221,6 +221,34 @@ export class Runtime implements vscode.Disposable {
     }
     return count;
   }
+  /** 用本机列表核对来源和账号 ID，经用户确认后只删除助手副本。取消或成功无返回，账号缺失及存储错误传播。 */
+  async deleteAccount(provider: "codex" | "antigravity", id: string): Promise<void> {
+    const account = provider === "codex"
+      ? (await this.store.state()).accounts.find(item => item.id === id)
+      : (await this.antigravity.view()).accounts.find(item => item.id === id);
+    if (!account) {throw new Error("账号已不存在，请刷新列表。");}
+    const name = provider === "codex" ? "Codex（GPT）" : "Antigravity（Gemini）";
+    let detail = "添加或切换账号时会保存当前登录。若正在使用这个账号，建议先切换再删除。";
+    if ("accountId" in account) {
+      detail = `账号/工作区：${account.accountId}\n重新使用时需要再次导入。已导出的文件会保留。`;
+      if (account.resetAttempts?.some(attempt => attempt.state !== "finished")) {
+        detail += "\n有重置卡使用结果待核实，删除也会清除本机用卡记录。建议先核实，避免重复使用。";
+      }
+    }
+    const answer = await vscode.window.showWarningMessage(`从助手删除 ${name} 账号 ${account.email}？`, {
+      modal: true,
+      detail: `仅删除助手在本机保存的账号记录和登录凭据，不会退出登录或注销官方账号。\n${detail}`,
+    }, "删除账号");
+    if (this.disposed) {return;}
+    if (answer !== "删除账号") {this.notice("已取消删除。"); return;}
+    if (provider === "codex") {
+      await this.store.deleteAccount(id);
+      this.autoResetConfirmations.delete(id);
+    } else {
+      await this.antigravity.deleteAccount(id);
+    }
+    this.notice(`已从助手删除 ${name} 账号 ${account.email}。`);
+  }
   /**
    * 将全部已保存账号分别导出为官方 auth.json 内容，包含已停用的账号。
    * - args: 无参数，由本机目录选择器确定导出位置。
@@ -425,10 +453,11 @@ export class Runtime implements vscode.Disposable {
           await this.refreshOne(account, includeResetCredits);
           if (account.id === active) {this.lastCurrent = Date.now();}
         }
-        if (includeResetCredits) {await this.resetCards.refresh(account.id);}
         this.changed.fire();
       }
-      if (!includeResetCredits) {this.resetRefreshPending = true;}
+      // 额度查询期间其他窗口可能删除账号，按最新列表查询重置卡。
+      if (includeResetCredits) {await this.resetCards.refresh();}
+      else {this.resetRefreshPending = true;}
       this.lastAll = Date.now();
       this.notice("额度已更新；查询失败的账号已显示具体原因。");
     } finally {
@@ -538,6 +567,10 @@ export class Runtime implements vscode.Disposable {
             }
             const state = await this.store.state();
             const account = state.accounts.find((item) => item.id === id);
+            // 删除本地副本不会改变官方登录，自动切号还需确认两端仍在列表中。
+            if (expectedId !== undefined && (!account || !state.accounts.some(item => item.id === expectedId))) {
+              return false;
+            }
             if (!account?.enabled) {
               throw new Error("目标账号不存在或已停用。");
             }

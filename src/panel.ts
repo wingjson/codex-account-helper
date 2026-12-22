@@ -122,6 +122,10 @@ export class Panel implements vscode.Disposable {
       }
     } else if (type === "export") {
       await this.runtime.exportAccounts();
+    } else if (type === "delete" || type === "antigravity_delete") {
+      const id = message?.["id"];
+      if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)) {throw new Error("待删除的账号标识无效。");}
+      await this.runtime.deleteAccount(type === "delete" ? "codex" : "antigravity", id);
     } else if (type === "antigravity_capture") {
       await this.runtime.antigravity.refresh();
     } else if (type === "antigravity_add") {

@@ -270,7 +270,7 @@ it("自动切号在页面已关闭时不读取或写入凭据，显式手动切�
   vi.spyOn(runtime.store, "backupAuth").mockResolvedValue("fixture");
   vi.spyOn(runtime.store, "update").mockResolvedValue();
   vi.spyOn(runtime.store, "state").mockResolvedValue({
-    accounts: [target.account],
+    accounts: [{ ...target.account, id: "new" }, target.account],
   });
   try {
     expect(await runtime.switchAccount(target.account.id, "new")).toBe(false);
@@ -282,6 +282,7 @@ it("自动切号在页面已关闭时不读取或写入凭据，显式手动切�
       return "fixture";
     });
     expect(await runtime.switchAccount(target.account.id, "new")).toBe(false);
+    expect(runtime.store.backupAuth).toHaveBeenCalledOnce();
     expect(ports.write).not.toHaveBeenCalled();
     expect(ports.pending).toBe(false);
     auth.mockClear();

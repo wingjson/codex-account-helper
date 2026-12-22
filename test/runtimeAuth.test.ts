@@ -6,9 +6,9 @@ import type * as vscode from "vscode";
 import { parseAuth } from "../src/accounts";
 import type { AuthFile } from "../src/models";
 
-const ports = vi.hoisted(() => ({ native: vi.fn(), fetch: vi.fn(), owned: vi.fn(), exportDialog: vi.fn(), command: vi.fn() }));
+const ports = vi.hoisted(() => ({ native: vi.fn(), fetch: vi.fn(), owned: vi.fn(), exportDialog: vi.fn(), command: vi.fn(), confirm: vi.fn() }));
 vi.mock("vscode", () => ({
-  window: { showOpenDialog: ports.exportDialog },
+  window: { showOpenDialog: ports.exportDialog, showWarningMessage: ports.confirm },
   commands: { executeCommand: ports.command },
   EventEmitter: class { event = () => ({ dispose() {} }); fire() {} dispose() {} },
   workspace: { workspaceFolders: [], getConfiguration: () => ({ get: (key: string, fallback: unknown) => key === "autoResumeEnabled" ? false : fallback }) },
@@ -35,6 +35,7 @@ beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "helper-auth-runtime-")); home = join(root, "home");
   await mkdir(home); vi.stubEnv("CODEX_HOME", home); vi.clearAllMocks();
   ports.owned.mockResolvedValue(undefined);
+  ports.confirm.mockReset().mockResolvedValue("删除账号");
   ports.exportDialog.mockReset().mockResolvedValue([{ fsPath: root }]);
   vi.spyOn(Provider.prototype, "quota").mockResolvedValue({ quota: { weekly: 90, checkedAt: Date.now() } });
   vi.spyOn(Provider.prototype, "listResetCredits").mockResolvedValue({ availableCount: 0, credits: [], checkedAt: Date.now() });
@@ -50,7 +51,11 @@ async function setup() {
   const secrets = new Map<string, string>();
   const context = {
     globalStorageUri: { fsPath: join(root, "store") }, logUri: { fsPath: join(root, "window", "exthost", "helper") },
-    secrets: { get: async (key: string) => secrets.get(key), store: async (key: string, value: string) => { secrets.set(key, value); } },
+    secrets: {
+      get: async (key: string) => secrets.get(key),
+      store: async (key: string, value: string) => { secrets.set(key, value); },
+      delete: async (key: string) => { secrets.delete(key); },
+    },
   } as unknown as vscode.ExtensionContext;
   const runtime = new Runtime(context); runtimes.push(runtime);
   vi.spyOn(runtime.views, "inUse").mockResolvedValue(false);
@@ -59,6 +64,80 @@ async function setup() {
   await runtime.store.update(state => ({ ...state, accounts: [a.account, b.account] }));
   return { runtime, a, b, context };
 }
+
+it("confirms the saved Codex identity, deletes only its local copy and preserves official auth", async () => {
+  const {runtime, a, b, context} = await setup(); await saveOfficial(a.auth);
+  await runtime.store.update(state => ({...state, activeId: a.account.id, generation: "unchanged"}));
+  await runtime.deleteAccount("codex", a.account.id);
+  expect(ports.confirm).toHaveBeenCalledWith(expect.stringContaining(a.account.email),
+    expect.objectContaining({modal: true, detail: expect.stringContaining(a.account.accountId)}), "删除账号");
+  expect(await runtime.store.state()).toEqual({accounts: [b.account], generation: "unchanged"});
+  expect(await context.secrets.get("account." + a.account.id)).toBeUndefined();
+  expect(await runtime.store.auth(b.account.id)).toEqual(b.auth);
+  expect(JSON.parse(await readFile(official(), "utf8"))).toEqual(a.auth);
+  expect(ports.command).not.toHaveBeenCalled();
+  await runtime.refreshAll();
+  expect(vi.mocked(Provider.prototype.quota).mock.calls.map(([auth]) => auth)).toEqual([b.auth]);
+  await expect(runtime.deleteAccount("codex", a.account.id)).rejects.toThrow("不存在");
+  expect(ports.confirm).toHaveBeenCalledOnce();
+});
+
+it("cancels deletion without changes and only deletes the confirmed provider for matching IDs", async () => {
+  const {runtime, a, b} = await setup();
+  const id = a.account.id;
+  vi.spyOn(runtime.antigravity, "view").mockResolvedValue({accounts: [{id, email: "google@example.invalid", method: "consumer", savedAt: 1}]});
+  const remove = vi.spyOn(runtime.antigravity, "deleteAccount").mockResolvedValue(undefined);
+  ports.confirm.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
+  await runtime.deleteAccount("codex", id);
+  await runtime.deleteAccount("antigravity", id);
+  expect(remove).not.toHaveBeenCalled();
+  expect(ports.confirm.mock.calls[1]?.[0]).toContain("google@example.invalid");
+  await runtime.deleteAccount("antigravity", id);
+  expect(remove).toHaveBeenCalledExactlyOnceWith(id);
+  expect((await runtime.store.state()).accounts).toEqual([a.account, b.account]);
+  expect(await runtime.store.auth(id)).toEqual(a.auth);
+});
+
+it("can remove a disabled account with a missing secret and warns about unresolved reset records", async () => {
+  const {runtime, a, b, context} = await setup();
+  await runtime.store.update(state => ({...state, accounts: [a.account, {...b.account, enabled: false,
+    resetAttempts: [{creditId: "card", requestId: "request", startedAt: 1, state: "unknown"}]}]}));
+  await context.secrets.delete("account." + b.account.id);
+  await runtime.deleteAccount("codex", b.account.id);
+  expect(ports.confirm.mock.calls[0]?.[1].detail).toContain("重置卡使用结果待核实");
+  expect((await runtime.store.state()).accounts).toEqual([a.account]);
+});
+
+it.each(["source", "target"])("cancels an automatic switch when its %s was removed", async removed => {
+  const {runtime, a, b} = await setup(); await saveOfficial(a.auth);
+  vi.mocked(runtime.views.inUse).mockResolvedValue(true);
+  await runtime.deleteAccount("codex", removed === "source" ? a.account.id : b.account.id);
+  expect(await runtime.switchAccount(b.account.id, a.account.id)).toBe(false);
+  expect(JSON.parse(await readFile(official(), "utf8"))).toEqual(a.auth);
+  expect(ports.command).not.toHaveBeenCalled();
+});
+
+it("keeps the account usable when either half of local deletion fails", async () => {
+  const {runtime, a, b, context} = await setup();
+  vi.spyOn(context.secrets, "delete").mockRejectedValueOnce(new Error("fixture secret failure"));
+  await expect(runtime.deleteAccount("codex", b.account.id)).rejects.toThrow();
+  expect((await runtime.store.state()).accounts).toEqual([a.account, b.account]);
+  vi.spyOn(runtime.store, "update").mockRejectedValueOnce(new Error("fixture index failure"));
+  await expect(runtime.deleteAccount("codex", b.account.id)).rejects.toThrow();
+  expect((await runtime.store.state()).accounts).toEqual([a.account, b.account]);
+  expect(await runtime.store.auth(b.account.id)).toEqual(b.auth);
+});
+
+it("keeps manual refresh running if another account is deleted during the batch", async () => {
+  const {runtime, a, b} = await setup();
+  vi.mocked(Provider.prototype.quota).mockImplementationOnce(async () => {
+    await runtime.deleteAccount("codex", b.account.id);
+    return {quota: {weekly: 80, checkedAt: Date.now()}};
+  });
+  await runtime.refreshAll();
+  expect((await runtime.store.state()).accounts.map(item => item.id)).toEqual([a.account.id]);
+  expect(vi.mocked(Provider.prototype.listResetCredits).mock.calls.map(([auth]) => auth)).toEqual([a.auth]);
+});
 
 it("recovers an inactive quarantined account from the external owner's new generation before querying", async () => {
   const { runtime, a, b } = await setup(); await saveOfficial(b.auth);

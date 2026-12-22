@@ -202,6 +202,20 @@ describe('manual reset card account UI', () => {
   });
 });
 
+it("requests deletion only for the selected provider and account, even on double click", async () => {
+  const {window, messages, button, card} = await setup();
+  const state = {type: "state", settings: {}, accounts: [account("codex", undefined, {enabled: false})],
+    antigravity: {accounts: [account("gemini"), account("pending")], pendingId: "pending"}};
+  window.dispatchEvent(new window.MessageEvent("message", {data: state}));
+  const remove = button(card("gemini"), "删除账号")!;
+  remove.click(); remove.click();
+  button(card("codex"), "删除账号")!.click();
+  expect(button(card("pending"), "删除账号")?.disabled).toBe(true);
+  expect(messages.slice(1)).toEqual([{type: "antigravity_delete", id: "gemini"}, {type: "delete", id: "codex"}]);
+  window.dispatchEvent(new window.MessageEvent("message", {data: state}));
+  expect(button(card("gemini"), "删除账号")?.disabled).toBe(false);
+});
+
 it("sends distinct Antigravity capture, add and account-specific switch actions", async () => {
   const {window,messages,deliver} = await setup();
   deliver([]);

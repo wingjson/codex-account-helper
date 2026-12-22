@@ -156,7 +156,20 @@ function resetCards(account) {
   section.append(automation, element("p", "reset-note", "手动使用仍需再次确认；自动使用只在本账号单独开启后生效。"));
   return section;
 }
-/** 只展示已保存的 Google 账号，所有登录操作由宿主执行。 */
+/** 仅发送账号标识，宿主按本机记录显示删除确认框。 */
+function deleteAccountButton(account, type, pending = false) {
+  const button = element("button", "secondary delete-account", "删除账号");
+  button.setAttribute("aria-label", `从助手删除账号 ${account.email}`);
+  button.title = pending ? "请先重载窗口确认切换" : "仅删除助手保存的本地账号和凭据";
+  button.disabled = pending;
+  button.onclick = () => {
+    if (button.disabled) return;
+    button.disabled = true;
+    send(type, { id: account.id });
+  };
+  return button;
+}
+
 /** 生成两个账号列表共用的邮箱、套餐和状态区域。 */
 function accountIdentity(account, index, current, plan, status, pro = false) {
   const identity = element("div", "account-identity");
@@ -184,6 +197,7 @@ function renderAntigravity(view) {
     const head = element("div", "account-head");
     head.append(accountIdentity(account, index, current, account.plan,
       current ? "正在使用" : account.id === view.pendingId ? "切换待确认" : "备用账号", /\bpro\b/i.test(account.plan ?? "")));
+    head.append(deleteAccountButton(account, "antigravity_delete", account.id === view.pendingId));
     card.append(head);
     const quota = account.quota;
     const groups = element("div", "model-quotas");
@@ -328,7 +342,7 @@ window.addEventListener("message", (event) => {
         send("move", { id: account.id, position: index + offset });
       sort.append(button);
     }
-    head.append(sort);
+    head.append(sort, deleteAccountButton(account, "delete"));
     card.append(head, element("p", "subscription", subscriptionLine(account)));
     const quotas = element(
       "div",

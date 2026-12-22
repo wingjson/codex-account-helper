@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { claims } from "./accounts";
 import { atomicJson, readJson, withLock } from "./coordination";
 import { record } from "./models";
+import { deleteSavedCredential } from "./store";
 import { AntigravityNative, type AntigravityPort, type AntigravityQuota, type AntigravityStatus } from "./antigravityNative";
 
 /** 已保存的 Antigravity 个人账号；此模型可发送到面板。 */
@@ -82,7 +83,7 @@ export class AntigravityAccounts {
     const accounts = state.accounts.map(({ id, email, method, savedAt, plan, quota, quotaUnavailable }) => ({
       id, email, method, savedAt, plan, quota, quotaUnavailable,
     }));
-    return { ...state, accounts, currentId: this.currentId };
+    return { ...state, accounts, currentId: accounts.some(item => item.id === this.currentId) ? this.currentId : undefined };
   }
 
   /** 保存已验证的原生记录与展示信息；输入原文、索引和官方状态；返回更新结果，存储错误传播。 */
@@ -145,6 +146,19 @@ export class AntigravityAccounts {
       } else {
         this.notice(onlySaved ? "Antigravity 当前账号已更新。" : `已保存 Antigravity 账号 ${result.account.email}。`);
       }
+    });
+  }
+
+  /** 删除指定本地快照，不读写官方登录。无返回，账号不存在、目标切换待确认或存储失败时抛错。 */
+  async deleteAccount(id: string): Promise<void> {
+    await this.operate(async () => {
+      const state = await this.state();
+      if (state.pendingId === id) {throw new Error("请先重载窗口确认 Antigravity 账号切换，再删除该账号。");}
+      const accounts = state.accounts.filter(account => account.id !== id);
+      if (accounts.length === state.accounts.length) {throw new Error("Antigravity 账号已不存在，请刷新列表。");}
+      await deleteSavedCredential(this.context.secrets, "antigravity.account." + id,
+        () => atomicJson(this.file, { ...state, accounts }));
+      if (this.currentId === id) {this.currentId = undefined;}
     });
   }
 

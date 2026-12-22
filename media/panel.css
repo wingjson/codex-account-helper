@@ -328,10 +328,23 @@ section {
 .account-state.active {
   color: var(--accent);
 }
+.account-head {
+  gap: 8px;
+}
 .sort {
   display: flex;
   gap: 3px;
   flex-shrink: 0;
+  margin-left: auto;
+}
+button.delete-account {
+  flex-shrink: 0;
+  padding: 3px 8px;
+  font-size: 11px;
+  color: var(--vscode-errorForeground, #f48771);
+}
+button.delete-account:hover:enabled {
+  border-color: currentColor;
 }
 .icon-button {
   padding: 1px;
