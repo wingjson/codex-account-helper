@@ -1,9 +1,9 @@
 import { mkdtemp, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const ports = vi.hoisted(() => ({ views: vi.fn(), state: vi.fn(), native: vi.fn(), command: vi.fn(), open: vi.fn(), sidebar: vi.fn(), title: vi.fn(), windowRunning: vi.fn(), home: "" }));
-vi.mock("vscode", () => ({ commands: { executeCommand: ports.command } }));
+vi.mock("vscode", () => ({ commands: { executeCommand: ports.command }, workspace: { getConfiguration: () => ({get: () => ({})}) } }));
 vi.mock("../src/bridge", () => ({ bridgeViews: ports.views, sidebarSession: ports.sidebar, windowSessionRunning: ports.windowRunning }));
 vi.mock("../src/sessions", () => ({ codexHome: () => ports.home, readSessionState: ports.state, openSession: ports.open, sessionTitle: ports.title }));
 vi.mock("../src/services/codexNativeSessionStatus", async importOriginal => ({ ...await importOriginal<typeof import("../src/services/codexNativeSessionStatus")>(), startNativeCodexSessionTurn: ports.native }));
@@ -107,7 +107,7 @@ it("opens the new editor in the original column and keeps continuation settings"
     action: "start-context-turn", id: target, text: expect.stringContaining("Continue the existing authorized step"),
   });
   expect(ports.command).toHaveBeenCalledWith("codexAccountHelper.bridge", {
-    action: "rename-context-thread", id: target, title: expect.stringMatching(/^\d{4}-\d{2}-\d{2} 续接 1 · Original task$/),
+    action: "rename-context-thread", id: target, title: expect.stringMatching(new RegExp(`^续接 — ${basename(s.root)} — Original task · \\d{4}-\\d{2}-\\d{2} #1$`)),
   });
   expect(ports.command).toHaveBeenLastCalledWith("codexAccountHelper.bridge", { action: "complete-context-handoff", source: id, target });
   const row = JSON.parse(await readFile(join(s.data, "context-handoffs", `${id}.json`), "utf8"));
@@ -147,11 +147,9 @@ it("reserves different daily numbers when two windows create continuations toget
   const otherWindow = new ContextHandoffRuntime(s.data, () => true, vi.fn());
   await Promise.all([s.runtime.tick(), otherWindow.tick()]);
   const titles = ports.command.mock.calls.filter(([, request]) => request.action === "rename-context-thread").map(([, request]) => request.title).sort();
-  expect(titles).toEqual([
-    expect.stringMatching(/^\d{4}-\d{2}-\d{2} 续接 1 · Original task$/),
-    expect.stringMatching(/^\d{4}-\d{2}-\d{2} 续接 2 · Original task$/),
-  ]);
-  expect(titles[0]).not.toMatch(/^2020-01-01/);
+  expect(titles).toEqual([1, 2].map(number =>
+    expect.stringMatching(new RegExp(`^续接 — ${basename(s.root)} — Original task · \\d{4}-\\d{2}-\\d{2} #${number}$`))));
+  expect(titles[0]).not.toContain("2020-01-01");
   s.runtime.dispose(); otherWindow.dispose();
 });
 it.each([true, false])("checks the created thread native cwd identity, same directory=%s", async same => {
@@ -234,7 +232,9 @@ it("keeps a sent handoff retryable until the page switch is confirmed, without s
   await s.runtime.tick();
   const file = join(s.data,"context-handoffs",`${id}.json`);
   expect(JSON.parse(await readFile(file,"utf8")).phase).toBe("sent");
-  switched = true; await s.runtime.tick();
+  ports.title.mockImplementation(async selected => selected === target ? "My custom name" : "Original task");
+  switched = true; await new ContextHandoffRuntime(s.data, () => true, vi.fn()).tick();
+  expect(ports.command.mock.calls.filter(([,request]) => request.action === "rename-context-thread")).toHaveLength(1);
   expect(JSON.parse(await readFile(file,"utf8")).phase).toBe("done");
   expect(ports.command.mock.calls.filter(([,request]) => request.action === "start-context-turn")).toHaveLength(1);
   s.runtime.dispose();

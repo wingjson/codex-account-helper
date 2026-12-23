@@ -2,6 +2,43 @@
 exports.summaryPrompt = "当前对话首次压缩后需要交接到全新对话。此轮仅生成交接摘要，不调用工具、不修改文件、不提交推送、不派发或重复执行任务。按以下项目整理当前有效状态：1.用户目标、授权范围和最新纠正；2.禁止事项、已否决或已撤回方案及其原因；3.准确工作区/分支和已改文件；4.已有工具证据支持的验证结果，与未验证内容、前助手判断分开；5.未完成步骤、阻塞及下一步。用户后来的纠正覆盖早先方案，不能把助手自行提出的设计或声称完成当作用户确认或已验证事实。此轮不能重新验证代码，只如实转述已有证据并标出不确定内容。保留已有协作 taskId/runId/stepKey/cursor，标明在跑任务，禁止重新派发。不要包含密钥、令牌、认证文件内容或完整历史。若原任务已完成 status=complete；仍有已授权且无阻塞的工作 status=continue；等待权限/输入或已停止则用 blocked/paused。输出严格 JSON：{\"status\":\"continue|complete|blocked|paused\",\"summary\":\"不超过12000字符的完整交接摘要\"}。";
 const COMMAND = "codexAccountHelper.bridge";
 exports.recoveryPrompt = "继续刚才中断的任务。先核对已有进度，仅完成尚未完成的部分。";
+// 普通对话与压缩续接共用。提示只匹配用户配置的别名，不把消息正文拼到标题里。
+exports.projectTitle = (title, cwd, aliases, hints = []) => {
+  let topic = title.replace(/\s+/g, " ").trim();
+  const path = require("node:path").win32;
+  const folder = path.parse(cwd.split(/[\\/]\.worktrees[\\/]/i)[0]).base;
+  const names = new Map();
+  for (const [key, value] of Object.entries(aliases ?? {})) {
+    if (!key.trim() || typeof value !== "string" || !value.trim()) continue;
+    const label = value.replace(/\s+/g, " ").trim();
+    names.set(key.trim().toLowerCase(), label);
+    names.set(label.toLowerCase(), label);
+  }
+  // 续接时若先前只识别到工作目录，允许这次的任务线索替换该前缀。
+  if (folder && topic.toLowerCase().startsWith(folder.toLowerCase() + " — ")) topic = topic.slice(folder.length + 3);
+  let project, prefix;
+  for (const text of [topic, ...hints]) {
+    const lower = text.toLowerCase();
+    let first = Infinity;
+    for (const [keyword, label] of names) {
+      for (let index = lower.indexOf(keyword); index >= 0 && index < first; index = lower.indexOf(keyword, index + 1)) {
+        if (/^[a-z0-9]/.test(keyword) && /[a-z0-9]/.test(lower.charAt(index - 1))) continue;
+        if (/[a-z0-9]$/.test(keyword) && /[a-z0-9]/.test(lower.charAt(index + keyword.length))) continue;
+        project = label;
+        first = index;
+        if (text === topic && index === 0) prefix = keyword;
+        break;
+      }
+    }
+    if (project) break;
+  }
+  project ??= names.get(folder.toLowerCase()) ?? folder;
+  if (!project) return topic;
+  prefix ??= project.toLowerCase();
+  const rest = topic.toLowerCase().startsWith(prefix) && !(/[a-z0-9]$/i.test(prefix) && /^[a-z0-9]/i.test(topic.slice(prefix.length)))
+    ? topic.slice(prefix.length).replace(/^\s*(?:—|·|:|：|-)?\s*/, "") : topic;
+  return rest ? project + " — " + rest : project;
+};
 // 两个扩展使用同一窗口键。扩展名是日志目录的最后一级，不参与计算。
 exports.recoveryWorkspaceKey = (home, logDirectory, workspaceFile, folders) => {
   const { dirname } = require("node:path");
@@ -22,6 +59,7 @@ exports.install = (provider, vscode, context, verifyProvider = false) => {
   const originalRegister = provider.registerClientCoordinationForWebview;
   const contextRequests = new Map();
   const freshThreads = new Map();
+  const pendingTitles = new Map();
   let contextProvider;
   let contextConnection;
   let disposed = false;
@@ -208,6 +246,7 @@ exports.install = (provider, vscode, context, verifyProvider = false) => {
       throw new Error("未确认由当前官方进程新建的空对话，未发送续接。");
     }
     const { settings } = entry;
+    pendingTitles.delete(id);
     // 首轮尚无日志和页面 owner；只允许创建本目标的同一连接提交一次，未知结果也不重发。
     freshThreads.delete(id);
     return contextRequest("turn/start", {
@@ -221,6 +260,39 @@ exports.install = (provider, vscode, context, verifyProvider = false) => {
       ...(settings.serviceTier ? { serviceTier: settings.serviceTier } : {}),
     });
   }
+  // 只处理本窗口新建、尚未命名的主对话。等官方生成标题后再加项目名，避免打断标题生成。
+  function observeTitle({ method, params }) {
+    if (method === "thread/started") {
+      const thread = params?.thread;
+      if (thread?.source === "vscode" && typeof thread.id === "string" && typeof thread.cwd === "string" &&
+        (thread.threadSource == null || thread.threadSource === "user") && !thread.archived && !thread.ephemeral &&
+        !thread.forkedFromId && !thread.parentThreadId && !thread.attachedToThreadId &&
+        !thread.name && !thread.preview && !thread.turns?.length &&
+        !freshThreads.has(thread.id)) pendingTitles.set(thread.id, thread.cwd);
+      return;
+    }
+    const id = params?.threadId;
+    if (method === "thread/archived" || method === "thread/deleted") {pendingTitles.delete(id); return;}
+    if (method !== "thread/name/updated" || !pendingTitles.has(id)) return;
+    const expected = params.threadName;
+    if (typeof expected !== "string" || !expected.trim()) return;
+    const cwd = pendingTitles.get(id);
+    pendingTitles.delete(id);
+    // 同一通知也由官方会话列表处理。仅尝试一次，沿用官方手动命名保护和服务器原名核对。
+    Promise.resolve().then(async () => {
+      const manager = provider.hostedManager?.manager;
+      if (disposed || typeof manager?.setThreadTitleWithResult !== "function") return;
+      const input = manager.getConversationTitleInput?.(id)?.input ?? [];
+      const hints = input.filter(item => item.type === "text" && typeof item.text === "string").map(item => item.text);
+      const aliases = vscode.workspace.getConfiguration("codexAccountHelper").get("projectTitleAliases", {});
+      const title = exports.projectTitle(expected, cwd, aliases, hints).slice(0, 160).replace(/[\uD800-\uDBFF]$/, "").trimEnd();
+      if (title && title !== expected) {
+        await manager.setThreadTitleWithResult(id, title, {
+          expectedTitle: expected, expectedServerTitles: [expected], requireAcknowledgement: true,
+        });
+      }
+    }).catch(() => console.warn("AI账号助手未能给新对话添加项目名。"));
+  }
   function ensureContextProvider() {
     const connection = provider.codexMcpConnection;
     if (typeof connection?.registerProvider !== "function" || typeof connection?.sendRequest !== "function") {
@@ -230,6 +302,7 @@ exports.install = (provider, vscode, context, verifyProvider = false) => {
       contextConnection = connection;
       contextProvider = connection.registerProvider("codex-account-helper-context", {
         onNotification(notification) {
+          if (!disposed) observeTitle(notification);
           const thread = notification.params?.threadId, turn = notification.params?.turn?.id;
           const held = queueHolds.get(thread);
           if (held && notification.method === "turn/completed" && turn && turn !== held.turnId) {
@@ -259,6 +332,7 @@ exports.install = (provider, vscode, context, verifyProvider = false) => {
             if (pending.freshSettings && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(thread?.id ?? "") &&
               Array.isArray(thread.turns) && thread.turns.length === 0 && thread.archived !== true && thread.status?.type !== "active" &&
               !pending.startedThreads.has(thread.id)) {
+              pendingTitles.delete(thread.id);
               freshThreads.set(thread.id, { settings: pending.freshSettings, connection });
             }
             pending.resolve(response.result);
@@ -274,7 +348,7 @@ exports.install = (provider, vscode, context, verifyProvider = false) => {
     return connection;
   }
   function watchTurns() {
-    if (!autoResume() || contextProvider) return;
+    if (contextProvider) return;
     try { ensureContextProvider(); }
     catch { /* 官方连接可能还在初始化；窗口检查时会再次接入。 */ }
   }
@@ -548,6 +622,7 @@ exports.install = (provider, vscode, context, verifyProvider = false) => {
   context.subscriptions.push({
     dispose() {
       disposed = true;
+      pendingTitles.clear();
       freshThreads.clear();
       queueHolds.clear();
       for (const pending of contextRequests.values()) {

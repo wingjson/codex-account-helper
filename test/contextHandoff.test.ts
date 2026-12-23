@@ -213,11 +213,22 @@ describe("first compaction handoff", () => {
 
   it("keeps the related title stable across retries and avoids stacking continuation prefixes", async () => {
     const date = new Date(2026, 10, 17, 12);
-    expect(handoffTitle("自动切换 Codex", date)).toBe("2026-11-17 续接 · 自动切换 Codex");
-    expect(handoffTitle("2026-11-16 续接 · 自动切换 Codex", date)).toBe("2026-11-17 续接 · 自动切换 Codex");
-    expect(handoffTitle("2026-11-16 续接 3 · 自动切换 Codex", date)).toBe("2026-11-17 续接 · 自动切换 Codex");
+    for (const original of ["自动切换 Codex", "2026-11-16 续接 · 自动切换 Codex", "2026-11-16 续接 3 · 自动切换 Codex",
+      "续接 — 工具箱 — 自动切换 Codex · 2026-11-16 #3", "工具箱 — 自动切换 Codex"]) {
+      expect(handoffTitle(original, date, "E:/tools", {tools: "工具箱"})).toBe("续接 — 工具箱 — 自动切换 Codex · 2026-11-17");
+    }
     const s = setup(); await compact(s); summary(s); await s.engine.step(oldId);
-    expect(s.row().targetTitle).toMatch(/^\d{4}-\d{2}-\d{2} 续接 1 · 自动切换 Codex$/);
+    expect(s.row().targetTitle).toMatch(/^续接 — project — 自动切换 Codex · \d{4}-\d{2}-\d{2} #1$/);
+  });
+
+  it("uses task evidence from a mixed workspace without copying the summary or recent input into the title", async () => {
+    const s = setup();
+    s.engine = new ContextHandoff(s.ports, () => ({tools: "工具箱", portal: "网站"}));
+    s.snapshot.recentUserMessages = [{logPath: "fixture", sourceLine: 1, text: "tools 私有信息"}];
+    await compact(s); summary(s);
+    s.snapshot.message = JSON.stringify({status: "complete", summary: "also mentions portal"});
+    await s.engine.step(oldId);
+    expect(s.row().targetTitle).toMatch(/^续接 — 工具箱 — 自动切换 Codex · \d{4}-\d{2}-\d{2} #1$/);
   });
 
   it("numbers the day's continuations after legacy entries and resets for a new day", async () => {
@@ -229,11 +240,16 @@ describe("first compaction handoff", () => {
       ...legacy, phase: "creating", targetId: undefined, targetTitle: "2026-11-17 续接 2 · 另一个主题",
     };
     const previous = [legacy, { ...legacy, phase: "pending" as const, targetId: undefined }];
-    await expect(nextHandoffTitle("2026-11-17 续接 · 新主题", previous)).resolves.toBe("2026-11-17 续接 2 · 新主题");
-    await expect(nextHandoffTitle("2026-11-17 续接 · 新主题", [...previous, reserved])).resolves.toBe("2026-11-17 续接 3 · 新主题");
+    await expect(nextHandoffTitle("2026-11-17 续接 · 新主题", previous)).resolves.toBe("续接 — 新主题 · 2026-11-17 #2");
+    await expect(nextHandoffTitle("2026-11-17 续接 · 新主题", [...previous, reserved])).resolves.toBe("续接 — 新主题 · 2026-11-17 #3");
+    const created = { ...legacy, targetTitle: "续接 — 工具箱 — 上次任务 · 2026-11-17 #8" };
+    await expect(nextHandoffTitle("续接 — 新主题 · 2026-11-17", [reserved, created])).resolves.toBe("续接 — 新主题 · 2026-11-17 #9");
     const long = await nextHandoffTitle(handoffTitle("长".repeat(160), new Date(2026, 10, 18, 12)), [...previous, reserved]);
     expect(long).toHaveLength(160);
-    expect(long).toMatch(/^2026-11-18 续接 1 · 长+$/);
+    expect(long).toMatch(/^续接 — 长+ · 2026-11-18 #1$/);
+    const emoji = await nextHandoffTitle(handoffTitle("字" + "🚀".repeat(120), new Date(2026, 10, 18)), []);
+    expect(emoji.length).toBeLessThanOrEqual(160);
+    expect(emoji).toMatch(/^续接 — 字🚀+ · 2026-11-18 #1$/u);
   });
 
   it("keeps an unsubmitted handoff pending across a new user turn and summarizes the latest completed turn", async () => {

@@ -4,6 +4,8 @@ const bridge = createRequire(import.meta.url)("../media/official-bridge.cjs");
 const id = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb";
 const settings = { cwd: "E:/project", model: "model-x", modelProvider: "openai", effort: "none", approvalPolicy: "never", approvalsReviewer: "auto_review", sandboxPolicy: { type: "workspaceWrite", writableRoots: ["E:/project", "E:/data"], networkAccess: false }, disabledPluginIds: ["disabled-one"], summary: "auto", serviceTier: "priority" };
 function setup(thread: Record<string, unknown> = { id, turns: [], status: { type: "idle" }, archived: false }) {
+  const setTitle = vi.fn(async () => "applied");
+  const input = vi.fn(() => ({input: [{type: "text", text: "Please update the tools settings"}]}));
   let handler!: (r: object) => Promise<unknown>;
   let onResult!: (r: object) => void;
   let onNotification!: (r: object) => void;
@@ -14,6 +16,7 @@ function setup(thread: Record<string, unknown> = { id, turns: [], status: { type
     onResult({ id: requestId, result });
   });
   const provider = {
+    hostedManager: {manager: {setThreadTitleWithResult: setTitle, getConversationTitleInput: input}},
     handleMessage: vi.fn(), sidebarViews: [], editorPanels: new Map(),
     getWebviewForPanel: (panel: object) => panel,
     postMessageToWebview: (view: object, probe: {requestId: string}) => provider.handleMessage(view, {
@@ -21,9 +24,54 @@ function setup(thread: Record<string, unknown> = { id, turns: [], status: { type
     }),
     codexMcpConnection: { registerProvider: vi.fn((_name, hooks) => { onResult = hooks.onResult; onNotification = hooks.onNotification; return { dispose() {} }; }), sendRequest: send },
   };
-  bridge.install(provider, { commands: { registerCommand: (_name: string, action: typeof handler) => { handler = action; return { dispose() {} }; } } }, { subscriptions: [] });
-  return { call: (r: object) => handler(r), send, provider, reply: (r: object) => onResult(r), notify: (r: object) => onNotification(r) };
+  bridge.install(provider, {
+    workspace: {getConfiguration: () => ({get: (key: string) => key === "projectTitleAliases" ? {tools: "工具箱"} : false})},
+    commands: { registerCommand: (_name: string, action: typeof handler) => { handler = action; return { dispose() {} }; } },
+  }, { subscriptions: [] });
+  return { call: (r: object) => handler(r), send, provider, setTitle, input, reply: (r: object) => onResult(r), notify: (r: object) => onNotification(r) };
 }
+const fresh = {id, source: "vscode", threadSource: "user", cwd: "E:/shared", preview: "", name: null, turns: []};
+const started = (thread = {}) => ({method: "thread/started", params: {thread: {...fresh, ...thread}}});
+const named = (threadName: string) => ({method: "thread/name/updated", params: {threadId: id, threadName}});
+
+it("prefixes the first generated name once even with automatic recovery off and respects a protected manual title", async () => {
+  const s = setup();
+  s.setTitle.mockResolvedValue("protected");
+  s.notify(started()); s.notify(named("修复登录")); s.notify(named("手动改名"));
+  await Promise.resolve();
+  expect(s.setTitle).toHaveBeenCalledExactlyOnceWith(id, "工具箱 — 修复登录",
+    {expectedTitle: "修复登录", expectedServerTitles: ["修复登录"], requireAcknowledgement: true});
+  expect(s.send).not.toHaveBeenCalled();
+});
+
+it("does not name existing, archived, forked, background, or handoff sessions as new chats", async () => {
+  const s = setup();
+  s.notify(named("old chat"));
+  for (const info of [{name: "custom"}, {preview: "old"}, {archived: true}, {ephemeral: true}, {turns: [{}]},
+    {forkedFromId: "other"}, {attachedToThreadId: "other"}, {parentThreadId: "other"}, {source: "exec"},
+    {source: {subAgent: {}}}, {threadSource: "guardian_review"}]) {
+    s.notify(started(info)); s.notify(named("old"));
+  }
+  s.notify(started()); s.notify({method: "thread/archived", params: {threadId: id}}); s.notify(named("archived"));
+  s.notify(started()); await s.call({action: "create-context-thread", settings});
+  s.notify(started()); await s.call({action: "start-context-turn", id, text: "hand off"});
+  s.notify(named("continuation"));
+  await Promise.resolve();
+  expect(s.setTitle).not.toHaveBeenCalled();
+});
+
+it("prefers explicit project names, handles worktrees and never repeats a project prefix", () => {
+  const aliases = {"tools-client": "工具箱", portal: "门户"};
+  expect(bridge.projectTitle("portal 登录", "E:/tools-client", aliases, ["tools-client"])).toBe("门户 — 登录");
+  expect(bridge.projectTitle("工具箱 — 登录", "E:/shared", aliases)).toBe("工具箱 — 登录");
+  expect(bridge.projectTitle("shared — 登录", "E:/shared", aliases, ["tools-client"])).toBe("工具箱 — 登录");
+  expect(bridge.projectTitle("portalTest", "E:/shared", aliases)).toBe("shared — portalTest");
+  expect(bridge.projectTitle("portalTest", "E:/shared", aliases, ["support portal"])).toBe("门户 — portalTest");
+  expect(bridge.projectTitle("调试", "E:/tools-client/.worktrees/fix", aliases)).toBe("工具箱 — 调试");
+  expect(bridge.projectTitle("整理  \n 数据", "E:/Project", {})).toBe("Project — 整理 数据");
+  expect(bridge.projectTitle("Apple", "E:/app", {})).toBe("app — Apple");
+  expect(bridge.projectTitle("调试", "E:/", {})).toBe("调试");
+});
 it("creates through the existing official process with exact model, effort and permissions", async () => {
   const s = setup();
   expect(await s.call({ action: "create-context-thread", settings })).toMatchObject({ thread: { id }, model: "model-x", reasoningEffort: "none" });

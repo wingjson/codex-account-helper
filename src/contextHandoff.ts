@@ -1,4 +1,4 @@
-import { summaryPrompt } from "../media/official-bridge.cjs";
+import { projectTitle, summaryPrompt } from "../media/official-bridge.cjs";
 import { z } from "zod";
 import { resolve } from "node:path";
 import { record, type SessionState } from "./models";
@@ -59,6 +59,7 @@ export const handoffRecordSchema = z.object({
   /** 摘要提交前冻结的近期用户引文，最多六条，保持来源和先后顺序。 */ recentUserMessages: z.array(handoffUserMessageSchema).max(6).optional(),
   /** 已确认创建的新会话，永不使用最近会话猜测。 */ targetId: sessionIdSchema.optional(),
   /** 摘要前捕获的标题，创建时加上日期和序号，页面重试沿用已保存的标题。 */ targetTitle: z.string().trim().min(1).max(160).optional(),
+  /** 首次命名已确认，重试打开页面时不再覆盖用户自定义的标题。 */ titleApplied: z.literal(true).optional(),
   /** 已确认开始的新会话轮次。 */ targetTurnId: z.string().optional(),
 });
 export type HandoffRecord = z.infer<typeof handoffRecordSchema>;
@@ -141,33 +142,46 @@ export function goalAllowsHandoff(status: string | undefined): boolean {
   return status === undefined || status === "complete" || status === "completed";
 }
 
-const handoffTitlePrefix = /^(\d{4}-\d{2}-\d{2}) 续接(?: ([1-9]\d*))? ·(?: |$)/;
+/** 识别新旧续接标题；输入单行标题，返回原主题、本地日期及可选当日序号，普通标题返回 undefined；不抛异常。 */
+function parseHandoffTitle(title: string) {
+  const current = /^续接 — (.+) · (\d{4}-\d{2}-\d{2})(?: #([1-9]\d*))?$/.exec(title);
+  if (current) {return { topic: current[1]!, day: current[2]!, number: current[3] };}
+  const legacy = /^(\d{4}-\d{2}-\d{2}) 续接(?: ([1-9]\d*))? · (.*)$/.exec(title);
+  return legacy ? { topic: legacy[3]!, day: legacy[1]!, number: legacy[2] } : undefined;
+}
 
-/** 生成日期与原主题关联的标题；输入原标题和本地日期；返回最多 160 字符标题；不抛约定异常。 */
-export function handoffTitle(title: string, date = new Date()): string {
-  const original = redactHandoffText(title).replace(handoffTitlePrefix, "").replace(/\s+/g, " ").trim();
+/** 为日期和可选序号预留空间；输入主题、日期及编号，返回不超过 160 字符的标题，不截断代理对；不抛异常。 */
+function datedTitle(topic: string, day: string, number?: number): string {
+  const suffix = ` · ${day}${number ? ` #${number}` : ""}`;
+  return (`续接 — ${topic}`).slice(0, 160 - suffix.length).replace(/[\uD800-\uDBFF]$/, "").trimEnd() + suffix;
+}
+
+/** 生成基础标题；输入原标题、本地日期、工作目录和可选别名及识别线索，返回不含序号的脱敏标题；不抛约定异常。 */
+export function handoffTitle(title: string, date = new Date(), cwd = "", aliases: Readonly<Record<string, string>> = {}, hints: readonly string[] = []): string {
+  const original = parseHandoffTitle(title)?.topic ?? title;
+  const topic = projectTitle(redactHandoffText(original), cwd, aliases, hints);
   const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-  return `${day} 续接 · ${original}`.slice(0, 160);
+  return datedTitle(redactHandoffText(topic), day);
 }
 
 /** 输入基础标题和已有交接记录；返回当日下一个有界标题；基础标题无效时抛 Error。 */
 export async function nextHandoffTitle(title: string, history: AsyncIterable<HandoffRecord> | Iterable<HandoffRecord>): Promise<string> {
-  const prefix = handoffTitlePrefix.exec(title);
-  if (!prefix) {throw new Error("续接标题缺少日期。");}
+  const parsed = parseHandoffTitle(title);
+  if (!parsed) {throw new Error("续接标题缺少日期。");}
   let lastNumber = 0;
   let legacyCount = 0;
   for await (const row of history) {
-    const previous = row.targetTitle && handoffTitlePrefix.exec(row.targetTitle);
-    if (!previous || previous[1] !== prefix[1]) {continue;}
-    if (!previous[2]) {
+    const previous = row.targetTitle && parseHandoffTitle(row.targetTitle);
+    if (!previous || previous.day !== parsed.day) {continue;}
+    if (!previous.number) {
       if (row.targetId) {legacyCount++;}
       continue;
     }
-    const number = Number(previous[2]);
+    const number = Number(previous.number);
     if (Number.isSafeInteger(number) && number < Number.MAX_SAFE_INTEGER) {lastNumber = Math.max(lastNumber, number);}
   }
   const number = Math.max(lastNumber, legacyCount) + 1;
-  return `${prefix[1]} 续接 ${number} · ${title.slice(prefix[0].length)}`.slice(0, 160).trimEnd();
+  return datedTitle(parsed.topic, parsed.day, number);
 }
 
 /** 构建新会话首条信息；输入记录和已验证摘要；返回有界提示；记录不完整抛 Error。 */
@@ -178,8 +192,8 @@ export function continuationPrompt(row: HandoffRecord): string {
 
 /** 一个原会话只交接一次；调用方以跨窗口锁覆盖整个 step。 */
 export class ContextHandoff {
-  /** 输入受控端口；建立交接器；无返回；不抛约定异常。 */
-  constructor(private readonly ports: HandoffPorts) {}
+  /** 输入受控端口及可选的本机项目别名读取器，默认按目录命名；建立交接器；无返回；不抛约定异常。 */
+  constructor(private readonly ports: HandoffPorts, private readonly aliases: () => Readonly<Record<string, string>> = () => ({})) {}
 
   /** 处理一个会话的安全边界；输入原 ID；无返回；外部不确定提交落盘后停止，读取/保存错误传播。 */
   async step(id: string): Promise<void> {
@@ -303,7 +317,10 @@ export class ContextHandoff {
     const settings = row.settings;
     if (row.phase === "ready") {
       if (!(await this.unchanged(row))) {return;}
-      row = await this.ports.prepareCreation(row, handoffTitle(row.targetTitle ?? current.title ?? `原对话 ${row.id.slice(0, 8)}`));
+      const hints = (row.recentUserMessages ?? []).map(message => message.text).reverse();
+      hints.push(row.summary.summary);
+      const title = handoffTitle(row.targetTitle ?? current.title ?? `原对话 ${row.id.slice(0, 8)}`, new Date(), settings.cwd, this.aliases(), hints);
+      row = await this.ports.prepareCreation(row, title);
       try {
         row.targetId = sessionIdSchema.parse(await this.ports.create(settings));
         if (row.targetId === row.id) {throw new Error("官方未创建全新对话。");}

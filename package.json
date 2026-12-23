@@ -2,7 +2,7 @@
   "name": "codex-account-helper",
   "displayName": "AI账号助手",
   "description": "AI account assistant with configurable coordination, execution, reviews and account recovery for VS Code.",
-  "version": "1.5.9-pre.88",
+  "version": "1.5.9-pre.89",
   "publisher": "local-tools",
   "license": "MIT",
   "engines": {
@@ -104,10 +104,17 @@
           "default": true,
           "description": "切号后自动重载 VS Code，并继续此前运行但尚未完成的原任务。"
         },
+        "codexAccountHelper.projectTitleAliases": {
+          "type": "object",
+          "scope": "machine",
+          "default": {},
+          "additionalProperties": { "type": "string", "minLength": 1, "maxLength": 48 },
+          "description": "新对话和压缩续接的项目别名。键为目录名或关键词，值为展示的项目名。未命中时用工作目录名。"
+        },
         "codexAccountHelper.autoContextHandoffEnabled": {
           "type": "boolean",
           "default": true,
-          "description": "观察到压缩或已压缩会话继续工作后，等待原轮次完成，生成摘要并切换到带日期和原标题的全新对话。新页面就绪后关闭旧标签，保留历史；停止或发送不确定时不自动重发。"
+          "description": "观察到压缩或已压缩会话继续工作后，等待原轮次完成，生成摘要并切换到带项目名、主题、日期和编号的续接对话。新页面就绪后关闭旧标签，保留历史；停止或发送不确定时不自动重发。"
         },
         "codexAccountHelper.hourlyThreshold": {
           "type": "number",

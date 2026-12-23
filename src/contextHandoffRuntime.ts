@@ -12,6 +12,11 @@ import { ContextHandoff, goalAllowsHandoff, handoffRecordSchema, handoffSummaryS
 import { record } from "./models";
 import { normalizeNativePath } from "./utils/nativePaths";
 
+/** 读取本机配置的目录名和关键词映射；无参数，未配置时返回空表，配置读取错误传播。 */
+function projectAliases(): Record<string, string> {
+  return vscode.workspace.getConfiguration("codexAccountHelper").get<Record<string, string>>("projectTitleAliases", {});
+}
+
 /** 优先从本窗口读取与数据库日志一致的状态，旧版本继续使用原生通道。 */
 async function handoffState(id: string) {
   let windowOwner = false;
@@ -91,7 +96,7 @@ export class ContextHandoffRuntime {
       open: (source, target) => this.open(source, target),
       startContinuation: (id, prompt, settings) => startTurn(id, prompt, settings, false),
       notice,
-    });
+    }, projectAliases);
   }
 
   /** 当前是否仍可开始提交；无输入；返回许可状态；不抛约定异常。 */
@@ -177,9 +182,12 @@ export class ContextHandoffRuntime {
   private async open(source: string, target: string): Promise<void> {
     const row = await this.load(source);
     if (row?.targetId !== target || !row.targetTurnId || row.phase !== "sent") {throw new Error("新会话首轮尚未确认，保留原标签。");}
-    const title = row.targetTitle ?? handoffTitle(await sessionTitle(source) ?? `原对话 ${source.slice(0, 8)}`);
-    if (await sessionTitle(target) !== title) {
-      await vscode.commands.executeCommand("codexAccountHelper.bridge", { action: "rename-context-thread", id: target, title });
+    if (!row.titleApplied) {
+      const title = row.targetTitle ?? handoffTitle(await sessionTitle(source) ?? `原对话 ${source.slice(0, 8)}`, new Date(), row.settings?.cwd, projectAliases());
+      if (await sessionTitle(target) !== title) {
+        await vscode.commands.executeCommand("codexAccountHelper.bridge", { action: "rename-context-thread", id: target, title });
+      }
+      await this.save({ ...row, titleApplied: true });
     }
     const views = await bridgeViews();
     const existing = views.find(view => view.path === `/local/${target}`);
