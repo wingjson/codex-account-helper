@@ -9,9 +9,21 @@ try {
     $pattern = '(?:^|\s)--hub-port(?:=|\s+)"?' + $port + '"?(?:\s|$)'
     $processes = @(Get-CimInstance Win32_Process -Filter "Name='agy.exe'")
     $own = @($processes | Where-Object { $_.CommandLine -match $pattern })
-    if ($own.Count -ne 1 -or $processes.Count -ne 1) {
-      [Console]::Write('{"error":"busy"}')
-    } else {[Console]::Write('{"ok":true}')}
+    # Only the sole matching hub can proceed. Classify blockers locally without returning command lines.
+    if ($own.Count -ne 1) {
+      [Console]::Write('{"error":"unverified"}')
+    } elseif ($processes.Count -eq 1) {
+      [Console]::Write('{"ok":true}')
+    } else {
+      $others = @($processes | Where-Object { $_.CommandLine -notmatch $pattern })
+      if ($others.Count -eq 1 -and $others[0].CommandLine -match '^\s*(?:"[^"]+"|\S+)\s+"?acp"?(?:\s|$)') {
+        [Console]::Write('{"error":"otherAgent"}')
+      } elseif ($others.Count -eq 1 -and $others[0].CommandLine -match '(?:^|\s)--hub(?:\s|$)') {
+        [Console]::Write('{"error":"otherWindow"}')
+      } else {
+        [Console]::Write('{"error":"busy"}')
+      }
+    }
     exit 0
   }
   Add-Type -TypeDefinition @'

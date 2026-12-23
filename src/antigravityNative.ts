@@ -133,7 +133,9 @@ export class AntigravityNative implements AntigravityPort {
     return new Promise((resolve, reject) => {
       const child = spawn("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
         "-File", join(this.extensionRoot(), "media", "antigravity-keyring.ps1")], { windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
-      const fail = (): void => reject(new Error("Antigravity 安全存储操作失败，请检查 Windows 凭据管理器。"));
+      const fail = (): void => reject(new Error(input["action"] === "check"
+        ? "无法确认本窗口的 Antigravity 进程。请打开官方侧栏，等加载完成后重试。"
+        : "Antigravity 安全存储操作失败，请检查 Windows 凭据管理器。"));
       let text = "";
       const timer = setTimeout(() => {child.kill(); fail();}, 15000);
       child.stdout.setEncoding("utf8");
@@ -147,7 +149,10 @@ export class AntigravityNative implements AntigravityPort {
           const result = record(JSON.parse(text.replace(/^\uFEFF/, "")) as unknown);
           if (!result) {fail(); return;}
           if (result["error"] === "changed") {reject(new Error("Antigravity 登录已被另一进程更新，请刷新后重试。")); return;}
-          if (result["error"] === "busy") {reject(new Error("还有其它 Antigravity 窗口或 CLI 进程，请先结束其任务并关闭，再切换账号。")); return;}
+          if (result["error"] === "otherAgent") {reject(new Error("协作工具正在使用 Antigravity。请等任务结束或模型列表加载完成后重试，无需关闭当前窗口。")); return;}
+          if (result["error"] === "otherWindow") {reject(new Error("另一个窗口正在使用 Antigravity。请等任务结束并关闭那个窗口后重试。")); return;}
+          if (result["error"] === "busy") {reject(new Error("还有其他 Antigravity 进程。请等协作任务或命令结束后重试。如有其他窗口仍在使用它，请先关闭那些窗口。")); return;}
+          if (input["action"] === "check" && result["ok"] !== true) {fail(); return;}
           if (result["error"]) {fail(); return;}
           resolve(result);
         } catch {fail();}

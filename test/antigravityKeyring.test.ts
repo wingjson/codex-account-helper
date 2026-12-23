@@ -37,6 +37,39 @@ afterEach(async () => {
   expect(result.status).toBe(0);
   await rm(root,{recursive:true,force:true});
 });
+it.skipIf(process.platform !== "win32")("checks the exact hub and explains competing processes without disclosing their arguments", async () => {
+  const file = join(root, "media", "antigravity-keyring.ps1");
+  const source = await readFile(file, "utf8");
+  const inventory = `Get-CimInstance Win32_Process -Filter "Name='agy.exe'"`;
+  expect(source).toContain(inventory);
+  const native = new AntigravityNative(() => root);
+  const rpc = vi.fn(async () => ({}));
+  Object.assign(native, {endpoint: async () => ({port: 4242}), rpc});
+  const hub = "agy.exe --hub --hub-port=4242";
+  const agent = '"C:\\Test Folder\\agy.exe" acp --app-data-dir antigravity';
+  const cases: [Array<string | null>, string][] = [
+    [[], "无法确认本窗口"], [["agy.exe --hub --hub-port=42420"], "无法确认本窗口"],
+    [[hub, hub], "无法确认本窗口"], [[hub, agent], "协作工具"], [[hub, "agy.exe acp"], "协作工具"],
+    [[hub, "agy.exe --hub --hub-port 1234"], "另一个窗口"],
+    [[hub, "agy.exe --print"], "其他 Antigravity 进程"], [[hub, null], "其他 Antigravity 进程"],
+    [[hub, agent, "agy.exe --hub --hub-port=1234"], "其他 Antigravity 进程"], [[hub], ""],
+  ];
+  for (const [lines, reason] of cases) {
+    rpc.mockClear();
+    const fixture = lines.map(line => ({CommandLine: line && line + " private-fixture"}));
+    await writeFile(file, source.replace(inventory, `foreach ($item in ('${JSON.stringify(fixture)}' | ConvertFrom-Json)) { $item }`));
+    if (!reason) {
+      await native.assertIdle();
+      expect(rpc).toHaveBeenCalledExactlyOnceWith({port: 4242}, "GetAllCascadeTrajectories");
+    } else {
+      const result = native.assertIdle();
+      await expect(result).rejects.toThrow(reason);
+      await expect(result).rejects.not.toThrow("private-fixture");
+      expect(rpc).not.toHaveBeenCalled();
+    }
+  }
+}, 30000);
+
 it.skipIf(process.platform !== "win32")("round-trips UTF-8 fixture credentials, checks concurrent updates and preserves the existing record on conflict", async () => {
   const native = new AntigravityNative(() => root);
   expect(await native.read()).toBeNull();
