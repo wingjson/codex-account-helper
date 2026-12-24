@@ -1,5 +1,5 @@
 const { createInterface } = require('node:readline');
-const { writeFileSync } = require('node:fs');
+const { appendFileSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const args = process.argv.slice(2);
 let config = { model: 'gemini-a', thought_level: 'low', mode: 'default' }, loaded = null, pending;
@@ -44,22 +44,31 @@ if (!args.includes('acp')) {
 } else {
 createInterface({ input: process.stdin }).on('line', line => {
   const message = JSON.parse(line);
+  if (args.includes('--trace') && message.method) appendFileSync(join(process.cwd(), 'methods.txt'), message.method + '\n');
   const result = value => output({ jsonrpc: '2.0', id: message.id, result: value });
   if (message.method === 'initialize') result({ protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [{ id: 'oauth-personal', name: 'Personal' }] });
   else if (message.method === 'authenticate') output({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: 'Do not initiate authentication during probing' } });
   else if (message.method === 'session/new' || message.method === 'session/load') {
     if (args.includes('--hang-setup')) return;
+    if (args.includes('--auth-error')) return output({ jsonrpc:'2.0', id:message.id, error:{code:-32000,message:'Authentication required'} });
+    if (args.includes('--model-eof')) return output({ jsonrpc:'2.0', id:message.id, error:{code:-32000,message:'failed to get model config: failed to get load code assist response: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF'} });
     if (message.method === 'session/load') {
       loaded = message.params.sessionId;
       output({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: loaded, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OLD_REPLY_MUST_NOT_BE_RETURNED' } } } });
     }
-    result({ sessionId: loaded || 'new-session', configOptions: options() });
+    if (args.includes('--early-tool')) output({ jsonrpc:'2.0', id:901, method:'session/request_permission', params:{sessionId:'new-session', toolCall:{toolCallId:'early',title:'premature tool',kind:'execute',rawInput:{command:'npm test'}}, options:[{optionId:'allow',name:'Allow once',kind:'allow_once'}]} });
+    const initial = args.includes('--mode-only') ? options().filter(o=>o.id==='mode') : options();
+    result({ sessionId: loaded || 'new-session', configOptions: initial });
   } else if (message.method === 'session/set_config_option') {
     const { configId, value } = message.params;
     if (!options().find(option => option.id === configId)?.options.some(option => option.value === value)) return output({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: 'Invalid option' } });
     config[configId] = value;
     if (configId === 'model') config.thought_level = config.model === 'gemini-a' ? 'low' : 'high';
-    result({ configOptions: options() });
+    if (args.includes('--switch-after-effort') && configId === 'thought_level') config.model = 'gemini-b';
+    const updated = options();
+    if (args.includes('--mode-only')) return result({configOptions:updated.filter(o=>o.id==='mode')});
+    if (args.includes('--empty-after-mode') && configId === 'mode') updated[0].options = [];
+    result({ configOptions: updated });
   } else if (message.method === 'session/prompt') {
     report(); const prompt = message.params.prompt.map(part => part.text || '').join('');
     if (prompt.includes('CLOSE_EARLY')) return process.exit(0);

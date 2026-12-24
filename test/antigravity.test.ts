@@ -32,6 +32,98 @@ async function adapter(milliseconds = 15000) {
 }
 
 describe('Antigravity integration', () => {
+  it.each(['--mode-only', '--empty-after-mode', '--model-eof'])('refreshes the model list before submitting a script once (%s)', async fault => {
+    const { AntigravityAdapter } = await import('../src/agents/adapters/antigravity');
+    const value = await request('EXECUTE_PROBE');
+    value.run.role = 'scriptExecutor'; value.run.scriptCommand = 'npm test';
+    value.run.binding.model = 'gemini-b'; value.run.binding.effort = 'xhigh';
+    if (fault === '--empty-after-mode') value.resumeSession = 'only-this-session';
+    const events: WorkerEvent[] = [];
+    const phases: string[] = [];
+    value.onPhase = phase => phases.push(phase);
+    let attempts = 0;
+    const worker = new AntigravityAdapter((command, args, options) =>
+      launcher(command, [...args, '--trace', ...(attempts++ === 0 ? [fault] : [])], options));
+    const handle = await worker.start(value, event => events.push(event));
+    expect((await handle.done).state).toBe('succeeded');
+    expect(attempts).toBe(2);
+    expect(events.filter(e => e.kind === 'session')).toHaveLength(1);
+    expect(events.filter(e => e.kind === 'error')).toHaveLength(1);
+    expect(phases).toEqual(['preparing', 'submitting']);
+    const root = value.task.project.root;
+    const calls = await readFile(join(root, 'methods.txt'), 'utf8');
+    expect(calls.match(/session\/prompt/g)).toHaveLength(1);
+    expect(calls.match(value.resumeSession ? /session\/load/g : /session\/new/g)).toHaveLength(2);
+    expect(JSON.parse(await readFile(join(root, 'acp-report.json'), 'utf8'))).toMatchObject({loaded:value.resumeSession,config:{model:'gemini-b',thought_level:'xhigh'}});
+  });
+  it('keeps a failed model lookup in one run and preserves the initial execution on recovery', async () => {
+    const { AntigravityAdapter } = await import('../src/agents/adapters/antigravity');
+    const root = (await request()).task.project.root;
+    let offline = true;
+    const worker = new AntigravityAdapter((command, args, options) =>
+      launcher(command, [...args, '--trace', ...(offline ? ['--mode-only'] : [])], options));
+    const store = new AgentStore(join(root,'team-data'));
+    const settings = emptySettings();
+    settings.enabled = true; settings.limits.reworks = 0; settings.tools.antigravity = process.execPath;
+    settings.executor = {tool:'antigravity',model:'gemini-a',effort:'low',instructions:''};
+    await store.saveProjectConfig(root,settings,0);
+    const runner = new AgentRunner(store,{antigravity:worker,codex:worker,claude:worker,grok:worker,'claude-cage':worker});
+    await runner.initialize();
+    const task = await runner.createTask({root,goal:'test',scope:['work.txt'],criteria:[{id:'C1',description:'done'}]});
+    const step = {taskId:task.id,stepKey:'start',role:'executor' as const,prompt:'HELLO',expectedRevision:1};
+    const finish = async (stepKey: string) => {
+      const run = await runner.runRole({...step,stepKey});
+      let page = await runner.getRun(task.id,run.id);
+      while (['queued','running'].includes(page.run.state)) page = await runner.getRun(task.id,run.id,page.cursor,500);
+      return page.run;
+    };
+    const failed = await finish(step.stepKey);
+    expect(failed).toMatchObject({state:'failed',executionNotStarted:true,sessionId:null});
+    expect(failed.reason).toMatch(/模型列表.*未发送/);
+    expect(failed.reason).not.toContain('不支持');
+    expect((await runner.runRole(step)).id).toBe(failed.id);
+    expect((await store.task(task.id)).runs).toHaveLength(1);
+    const calls = await readFile(join(root,'methods.txt'),'utf8');
+    expect(calls.match(/session\/new/g)).toHaveLength(3);
+    expect(calls).not.toContain('session/prompt');
+    offline = false;
+    expect((await finish('after-recovery')).state).toBe('succeeded');
+    await expect(runner.runRole({...step,stepKey:'extra'})).rejects.toThrow('返工上限');
+  }, 30000);
+  it('retries an empty model list in the settings panel without prompting', async () => {
+    const { AntigravityAdapter } = await import('../src/agents/adapters/antigravity');
+    const value = await request();
+    let attempts = 0;
+    const worker = new AntigravityAdapter((command,args,options) =>
+      launcher(command,[...args,...(attempts++ === 0 ? ['--mode-only'] : [])],options));
+    expect((await worker.probe(value.profile)).models).toHaveLength(2);
+    expect(attempts).toBe(2);
+  });
+  it.each(['unavailable', 'auth', 'cancel', 'permission', 'switched', 'post-submit'] as const)('never retries %s as a missing model list', async mode => {
+    const { AntigravityAdapter } = await import('../src/agents/adapters/antigravity');
+    const value = await request(mode === 'post-submit' ? 'CLOSE_EARLY' : 'HELLO');
+    const root = value.task.project.root;
+    value.run.binding.model = mode === 'unavailable' ? 'not-listed' : 'gemini-a';
+    if (mode === 'switched') value.run.binding.effort = 'high';
+    let attempts = 0, stopped = false;
+    value.isStopped = () => stopped;
+    const flags = {
+      auth:['--auth-error'], permission:['--mode-only','--early-tool'], cancel:['--mode-only'],
+      switched:['--switch-after-effort'], unavailable:[], 'post-submit':[],
+    }[mode];
+    const worker = new AntigravityAdapter((command,args,options) => {
+      attempts++; return launcher(command,[...args,'--trace',...flags],options);
+    });
+    const started = worker.start(value, e => { if (mode === 'cancel' && e.kind === 'error') stopped = true; });
+    if (mode === 'post-submit') expect((await (await started).done).state).toBe('unknown');
+    else {
+      const expected = { unavailable:/所选模型/, auth:/Authentication/, cancel:/停止|取消/, permission:/工具|权限/, switched:/未保持所选模型/ };
+      await expect(started).rejects.toThrow(expected[mode]);
+      expect(await readFile(join(root,'methods.txt'),'utf8')).not.toContain('session/prompt');
+    }
+    expect(attempts).toBe(1);
+  });
+
   it.each(['STARTED', 'TOOL', 'USED', 'NO_USAGE', 'PARTIAL', 'NO_AUTH', 'LATE', 'RESUME'])(
     'does not retry an eligibility error with %s', async mode => {
       const value = await request('CHECK_NETWORK ' + mode, 'reviewer');
