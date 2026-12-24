@@ -10,6 +10,8 @@ import type { Launcher } from '../src/agents/adapters/process';
 import { workerRequest } from './agentFixtures';
 import { startAgentHost } from '../src/agents/host';
 import { AgentClient } from '../src/agents/client';
+import { AgentStore } from '../src/agents/store';
+import { AgentRunner } from '../src/agents/runner';
 
 vi.mock('node:os', async original => {
   const actual = await original<typeof import('node:os')>();
@@ -30,6 +32,58 @@ async function adapter(milliseconds = 15000) {
 }
 
 describe('Antigravity integration', () => {
+  it.each(['STARTED', 'TOOL', 'USED', 'NO_USAGE', 'PARTIAL', 'NO_AUTH', 'LATE', 'RESUME'])(
+    'does not retry an eligibility error with %s', async mode => {
+      const value = await request('CHECK_NETWORK ' + mode, 'reviewer');
+      if (mode === 'RESUME') value.resumeSession = 'specific-session';
+      const handle = await (await adapter()).start(value, () => {});
+      const result = await handle.done;
+      expect(result.state).toBe(mode === 'LATE' ? 'unknown' : 'needs_input');
+      expect(result.retryablePreflight).toBeUndefined();
+    });
+
+  it.each(['recovered', 'offline', 'cancelled'])('keeps one review run across a Google eligibility disconnect (%s)', async mode => {
+    const { AntigravityAdapter } = await import('../src/agents/adapters/antigravity');
+    const root = (await request()).task.project.root;
+    const pids: number[] = [];
+    const worker = new AntigravityAdapter((command, args, options) => {
+      const retry = pids.length && mode === 'recovered';
+      const child = launcher(command, retry ? [...args, '--reconnected'] : args, options);
+      pids.push(child.pid!);
+      return child;
+    });
+    const store = new AgentStore(join(root, 'team-data'));
+    const settings = emptySettings();
+    settings.enabled = true;
+    settings.planReviewer = { tool: 'antigravity', model: 'gemini-4-neon', effort: 'medium', instructions: '' };
+    settings.executor = settings.planReviewer;
+    settings.tools.antigravity = process.execPath;
+    const config = await store.saveProjectConfig(root, settings, 0);
+    const runner = new AgentRunner(store, { antigravity: worker, codex: worker, claude: worker, grok: worker, 'claude-cage': worker });
+    await runner.initialize();
+    const task = await runner.createTask({ root, goal: 'review', scope: ['.'], criteria: [{ id: 'C1', description: 'review' }], planReview: true });
+    const input = { taskId: task.id, stepKey: 'review', role: 'planReviewer' as const, expectedRevision: config.revision, prompt: 'CHECK_NETWORK' };
+    const run = await runner.runRole(input);
+    let page = await runner.getRun(task.id, run.id);
+    const notices: string[] = [];
+    while (['queued', 'running'].includes(page.run.state)) {
+      page = await runner.getRun(task.id, run.id, page.cursor, 300);
+      notices.push(...page.events.filter(event => event.kind === 'error').map(event => event.text));
+      if (mode === 'cancelled' && notices.length) await runner.cancelTask(task.id);
+    }
+    expect(notices).toHaveLength(mode === 'offline' ? 2 : 1);
+    expect(pids).toHaveLength(mode === 'offline' ? 3 : mode === 'recovered' ? 2 : 1);
+    if (mode === 'recovered') {
+      expect(page.run).toMatchObject({ state: 'succeeded', pid: pids.at(-1), sessionId: 'review-session' });
+      expect((await runner.runRole(input)).id).toBe(run.id);
+    } else if (mode === 'offline') {
+      expect(page.run.state).toBe('failed');
+      expect(page.run.reason).toMatch(/上限.*EOF/);
+    } else {
+      expect(page.run.state).toBe('cancelled');
+    }
+  });
+
   it('saves the new tool without invalidating existing three-tool configurations', () => {
     const old = { ...emptySettings(), tools: { codex: 'C:/codex.exe', claude: null, grok: 'C:/grok.exe' } };
     expect(editableConfigSchema.parse(old).tools).toMatchObject({ ...old.tools, antigravity: null });

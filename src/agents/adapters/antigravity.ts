@@ -9,6 +9,9 @@ import { matchesScriptCommand, checkExecutable, diagnostic, event, field, jsonWo
 
 type Options = NonNullable<NewSessionResponse["configOptions"]>;
 
+// The CLI checks eligibility before opening a conversation. "oauth2" in the URL is not a login failure.
+const eligibilityDisconnect = /^Eligibility check failed: (?:Get|Post) "https:\/\/(?:[\w-]+\.)+googleapis\.com\/[^"\r\n]*": (?:(unexpected )?EOF|context deadline exceeded|net\/http: TLS handshake timeout|(?:read tcp [^\r\n]+: )?(?:connection reset by peer|i\/o timeout))$/i;
+
 /** 读取实际会话配置项；输入最新选项与类别；返回选项或空值；不抛异常。 */
 function option(options: Options, category: string): Options[number] | undefined {
   return options.find(value => value.category === category || value.id === category);
@@ -79,10 +82,15 @@ export class AntigravityAdapter implements WorkerAdapter {
     if (request.resumeSession) {args.push("--conversation", request.resumeSession);}
     const queryHint = queryReview ? `\nAvailable read-only inspection commands (use exactly as shown):\n${queries.join("\n")}\nUse the native read and search tools for individual files.` : "";
     const input = { event: "user", message: { content: `${localTimeContext()}${queryHint}\n${request.run.prompt}` } };
-    let denied = false;
+    let denied = false, firstEvent = true;
     return jsonWorker({ ...request, run: { ...request.run, prompt: JSON.stringify(input) + "\n" } }, args, (value, state) => {
+      if (state.terminal?.retryablePreflight) {
+        state.terminal = { state: "unknown", text: "", reason: "Antigravity 预检失败后仍有事件，无法确认发送状态。" };
+      }
       if (state.terminal) {return;}
       const kind = field(value, "event");
+      const onlyResult = firstEvent && kind === "result";
+      firstEvent = false;
       const item = record(value);
       if (kind === "init") {
         const session = field(value, "conversation_id"), model = field(item?.["init"], "model");
@@ -107,6 +115,13 @@ export class AntigravityAdapter implements WorkerAdapter {
         const session = field(result, "conversation_id");
         if (session) {event(emit, "session", session);}
         event(emit, "usage", JSON.stringify(result?.["usage"] ?? {}));
+        const usage = record(result?.["usage"]);
+        if (onlyResult && !request.resumeSession && !request.run.resumeRunId && status === "ERROR" &&
+            !session && !field(value, "conversation_id") && !text && usage?.["total_tokens"] === 0 &&
+            Object.values(usage).every(count => count === 0) && eligibilityDisconnect.test(reason)) {
+          state.terminal = { state: "failed", retryablePreflight: true, text: "", reason };
+          return;
+        }
         state.terminal = { state: denied || status === "WAITING" || /auth|log.?in|401|403|permission|denied|认证|权限/i.test(reason) ? "needs_input" : status === "SUCCESS" ? "succeeded" : status === "CANCELED" || status === "INTERRUPTED" ? "cancelled" : status === "ERROR" ? "failed" : "unknown", text, reason: denied ? "Antigravity 审查请求了只读角色不允许的操作，已由原生权限拒绝。" : reason };
       }
     }, this.launcher);

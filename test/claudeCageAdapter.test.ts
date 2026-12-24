@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ClaudeCageAdapter } from '../src/agents/adapters/claudeCage';
 import type { Launcher } from '../src/agents/adapters/process';
@@ -26,7 +27,7 @@ async function setup(mode = '') {
   const launcher: Launcher = (_command, args, options) => spawn(process.execPath, [resolve('test/fixtures/agents/cage.cjs'), ...args], {
     ...options, stdio: 'pipe', env: { ...options.env, CAGE_TEST_ROOT: root, CAGE_TEST_MODE: mode },
   });
-  const calls = async (): Promise<{ args: string[]; input: string }[]> =>
+  const calls = async (): Promise<{ args: string[]; input: string; cwd: string }[]> =>
     (await readFile(join(root, 'calls.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
   return { request, adapter: new ClaudeCageAdapter(launcher), calls };
 }
@@ -77,15 +78,39 @@ it.each(['reserved', 'profile-changed', 'refresh-fails'])('does not send after %
   expect(operations.some(call => call.args.includes('-p'))).toBe(false);
 });
 
-it('uses the same managed account for one greeting in an existing Cage project', async () => {
-  const { request, adapter, calls } = await setup();
+it.each(['', 'reconnect'])('greets once in Taiwan Traditional Chinese without a Cage project (%s)', async mode => {
+  const { request, adapter, calls } = await setup(mode);
   expect(await adapter.greet(request.profile)).toBe('已确认摘要。');
   const operations = await calls();
-  expect(operations.filter(call => call.args[1] === 'request').map(call => call.args.slice(2)))
-    .toEqual([['GET', '/api/mobile/cli/projects']]);
+  expect(operations.some(call => call.args.some(arg => arg.includes('projects')))).toBe(false);
+  expect(operations.filter(call => call.args[2] === 'proxy.status')).toHaveLength(mode ? 3 : 2);
+  expect(operations.filter(call => call.args[2] === 'claude-accounts.change')).toHaveLength(1);
   const sends = operations.filter(call => call.args.includes('-p'));
   expect(sends).toHaveLength(1);
+  expect(sends[0].cwd).toBe(dirname(request.profile.command));
+  expect(sends[0].args.at(-1)).toMatch(/臺灣.*繁體中文/);
+  expect(sends[0].input).toContain('想確認一下連線有沒有通');
+  expect(sends[0].args).toContain('--no-session-persistence');
   expect(sends[0].args[sends[0].args.indexOf('cage-private-claude') + 1]).toBe('b'.repeat(24));
+});
+
+it.each([['offline', 3, 0], ['closed', 1, 0], ['reserved', 1, 0], ['profile-changed', 1, 0],
+  ['lost-result', 2, 1], ['error-auth', 2, 1], ['error-details', 2, 1]] as const)(
+  'bounds read-only connection checks and never replays a greeting (%s)', async (mode, checks, sends) => {
+    const { adapter, request, calls } = await setup(mode);
+    await expect(adapter.greet(request.profile)).rejects.toThrow();
+    const operations = await calls();
+    expect(operations.filter(call => call.args[2] === 'proxy.status')).toHaveLength(checks);
+    expect(operations.filter(call => call.args.includes('-p'))).toHaveLength(sends);
+  });
+
+it('stops before another connection check when a review is cancelled', async () => {
+  const { request, adapter, calls } = await setup('reconnect');
+  const isStopped = () => existsSync(join(request.task.project.root, 'calls.jsonl'));
+  await expect(adapter.start({ ...request, isStopped }, () => {})).rejects.toThrow('已停止');
+  const operations = await calls();
+  expect(operations.filter(call => call.args[2] === 'proxy.status')).toHaveLength(1);
+  expect(operations.some(call => call.args.includes('-p'))).toBe(false);
 });
 
 it('reports the actual failed Claude result fields while hiding credentials and personal details', async () => {

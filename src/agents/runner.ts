@@ -2,14 +2,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { AgentStore, resolveProject } from "./store";
 import { artifactId, captureSnapshot } from "./artifacts";
 import { evidenceSchema, finalizePlanInputSchema, reviewSchema, runInputSchema, runSchema, taskInputSchema, summarizeTask, type FinalizePlanInput, type EditableConfig, type PlanningRole, type TaskSummary, type RunInput, type RunRecord, type TaskInput, type TaskRecord, type ToolId, type ToolProfile, type WorkerAdapter, type WorkerEvent, type WorkerHandle, type WorkerResult } from "./contracts";
-import { diagnostic } from "./adapters/process";
+import { diagnostic, preflightRetryDelays } from "./adapters/process";
 import { stopWorkerJob } from "./reconcile";
 import { prepareCageBrief, restoreCageCriteria, restoreCageReferences, validateCageBrief } from "./cageBrief";
-import { coordinatorPlanSchema, coordinatorFinalSchema, coordinatorAcceptanceSchema, coordinatorResultFormats, type RoleBinding } from "./contracts";
+import { coordinatorPlanSchema, coordinatorFinalSchema, coordinatorAcceptanceSchema, coordinatorResultFormats, type RoleBinding, type WorkerRequest } from "./contracts";
 import { resolveCodexCommand } from "./paths";
 
 export interface RunPage {
@@ -294,11 +295,17 @@ export class AgentRunner {
 
   /** 启动并跟踪一次工具；输入内部任务/调用/路径/会话/剩余毫秒（null 不限时）；返回完成 Promise；错误转为记录，不自动重发。 */
   private async execute(task: TaskRecord, run: RunRecord, profile: ToolProfile, resumeSession: string | null, milliseconds: number | null): Promise<void> {
-    let handle: WorkerHandle | undefined;
     let polishing = false;
     let bytes = 0;
+    const isStopped = (): boolean => this.stops.has(run.id) || run.endedAt !== null;
+    const stoppedResult = (text = ""): WorkerResult => {
+      const reason = this.stops.get(run.id) ?? run.reason;
+      const cancelled = reason === "用户取消任务。" || run.authPaused;
+      return { state: run.state === "unknown" ? "unknown" : cancelled ? "cancelled" : "failed", text, reason };
+    };
     const stop = async (reason: string): Promise<void> => {
       this.stops.set(run.id, reason);
+      const handle = this.handles.get(run.id);
       if (handle && !(await handle.cancel())) {await this.finish(task, run, { state: "unknown", text: "", reason: "无法核实子进程已停止，禁止重新派发。" });}
     };
     const timer = milliseconds === null ? undefined : setTimeout(() => { void stop("运行时间达到上限。").catch(() => undefined); }, milliseconds);
@@ -312,7 +319,30 @@ export class AgentRunner {
       if (value.kind === "session") {run.sessionId = value.text;}
       if (value.kind === "model") {run.actualModel = value.text;}
       this.changes.emit("change", task.id);
-      if (value.kind === "session") {void this.exclusive(() => this.persist(task)).catch(() => { this.stops.set(run.id, "无法保存运行身份，已停止。"); if (handle) {void handle.cancel();} });}
+      if (value.kind === "session") {void this.exclusive(() => this.persist(task)).catch(() => { this.stops.set(run.id, "无法保存运行身份，已停止。"); void this.handles.get(run.id)?.cancel(); });}
+    };
+    // Keep the same run, time budget and cancellation target through a failed preflight.
+    const invoke = async (request: WorkerRequest, onEvent: (value: WorkerEvent) => void): Promise<WorkerResult> => {
+      const adapter = this.adapters[request.run.binding.tool];
+      for (let attempt = 0; !isStopped(); attempt++) {
+        const handle = await adapter.start({ ...request, isStopped }, onEvent);
+        this.handles.set(run.id, handle); run.pid = handle.pid; run.state = "running";
+        await this.exclusive(() => this.persist(task));
+        if (isStopped() && !await handle.cancel()) {
+          return { state: "unknown", text: "", reason: "无法核实子进程已停止。" };
+        }
+        const result = await handle.done;
+        if (result.state === "unknown") {return result;}
+        if (isStopped()) {return stoppedResult(result.text);}
+        if (!result.retryablePreflight || result.state !== "failed") {return result;}
+        const wait = preflightRetryDelays[attempt];
+        if (!wait) {return { ...result, reason: "连接预检重试已达上限。" + result.reason };}
+        this.handles.delete(run.id); run.pid = null;
+        emit({ kind: "error", text: `网络预检中断，尚未提交给模型。${wait / 1000} 秒后重试（${attempt + 1}/${preflightRetryDelays.length}）。`, time: this.clock() });
+        await this.exclusive(() => this.persist(task));
+        await delay(wait);
+      }
+      return stoppedResult();
     };
     try {
       if (this.stops.has(run.id)) { await this.finish(task, run, { state: "cancelled", text: "", reason: this.stops.get(run.id) ?? "已取消。" }); return; }
@@ -321,21 +351,14 @@ export class AgentRunner {
         polishing = true;
         polish.state = "running";
         const editorRun: RunRecord = { ...structuredClone(run), role: "cageEditor", binding: polish.binding, command: polish.command, codexHome: polish.codexHome, prompt: polish.prompt };
-        handle = await this.adapters[polish.binding.tool].start({ task: structuredClone(task), run: editorRun,
+        const rewritten = await invoke({ task: structuredClone(task), run: editorRun,
           profile: { command: polish.command, ...(polish.codexHome ? { codexHome: polish.codexHome } : {}) }, resumeSession: null }, value => {
           if (value.kind === "session") {polish.sessionId = value.text;}
           if (value.kind === "model") {polish.actualModel = value.text;}
           emit({ ...value, kind: "text", text: `[Cage 话术润色 · ${polish.binding.tool}] ${value.text}` });
         });
-        this.handles.set(run.id, handle); run.pid = handle.pid; run.state = "running";
-        await this.exclusive(() => this.persist(task));
-        if (this.stops.has(run.id)) {await handle.cancel();}
-        const rewritten = await handle.done;
-        if (this.stops.has(run.id) && rewritten.state !== "unknown") {
-          rewritten.state = this.stops.get(run.id) === "用户取消任务。" || run.authPaused ? "cancelled" : "failed";
-          rewritten.reason = this.stops.get(run.id) ?? "已停止。";
-        }
         polish.state = rewritten.state; polish.reason = rewritten.reason;
+        if (run.endedAt !== null) {return;}
         if (rewritten.state !== "succeeded" || this.stops.has(run.id)) {await this.finish(task, run, rewritten); return;}
         // Validate the actual model output again before sending it to Cage.
         polish.result = validateCageBrief(task, rewritten.text);
@@ -343,19 +366,20 @@ export class AgentRunner {
         run.prompt = prepareCageBrief(task, { taskId: task.id, stepKey: run.stepKey, role: run.role,
           ...(run.coordinatorStage ? { coordinatorStage: run.coordinatorStage } : {}), prompt: "", expectedRevision: run.configRevision, cageBrief: polish.result });
         await this.exclusive(() => this.persist(task));
-        this.handles.delete(run.id); handle = undefined;
+        this.handles.delete(run.id);
         polishing = false;
         if (this.stops.has(run.id)) {await this.finish(task, run, { state: "cancelled", text: "", reason: this.stops.get(run.id) ?? "已取消。" }); return;}
       }
-      handle = await this.adapters[run.binding.tool].start({ task: structuredClone(task), run: structuredClone(run), profile, resumeSession }, emit);
-      this.handles.set(run.id, handle); run.pid = handle.pid; run.state = "running";
-      await this.exclusive(() => this.persist(task));
-      if (this.stops.has(run.id)) { const stopped = await handle.cancel(); if (!stopped) { await this.finish(task, run, { state: "unknown", text: "", reason: "无法核实子进程已停止。" }); return; } }
-      const result = await handle.done;
-      if (this.stops.has(run.id) && result.state !== "unknown") { result.state = this.stops.get(run.id) === "用户取消任务。" || run.authPaused ? "cancelled" : "failed"; result.reason = this.stops.get(run.id) ?? result.reason; }
-      await this.finish(task, run, result);
+      const result = await invoke({ task: structuredClone(task), run: structuredClone(run), profile, resumeSession }, emit);
+      if (run.endedAt === null) {await this.finish(task, run, result);}
     } catch (error) {
+      if (run.state === "unknown" && run.endedAt !== null) {return;}
+      const handle = this.handles.get(run.id);
       const stopped = !handle || await handle.cancel();
+      if (stopped && this.stops.has(run.id) && run.endedAt === null) {
+        await this.finish(task, run, stoppedResult());
+        return;
+      }
       if (polishing && run.cagePolish) {run.cagePolish.state = stopped ? "failed" : "unknown"; run.cagePolish.reason = diagnostic(error instanceof Error ? error.message : String(error));}
       await this.finish(task, run, { state: stopped ? "failed" : "unknown", text: "", reason: diagnostic(error instanceof Error ? error.message : String(error)) });
     } finally { clearTimeout(timer); this.handles.delete(run.id); this.stops.delete(run.id); }

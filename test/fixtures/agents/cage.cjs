@@ -9,13 +9,16 @@ process.stdin.on('data', chunk => { input += chunk; });
 process.stdin.on('end', () => {
   const file = join(root, 'calls.jsonl');
   const previous = existsSync(file) ? readFileSync(file, 'utf8') : '';
-  appendFileSync(file, JSON.stringify({ args, input }) + '\n');
+  appendFileSync(file, JSON.stringify({ args, input, cwd: process.cwd() }) + '\n');
   const reply = data => console.log(JSON.stringify({ protocol: 1, status: 'completed', data }));
   if (args[0] === 'agent') {
-    if (args[1] === 'request') return reply({ http_status: 200, body: { ready: true, projects: [{ path: root }] } });
+    if (args[1] === 'request') return reply({ http_status: 200, body: { ready: true, projects: [] } });
     const operation = args[2];
     const now = Date.now() / 1000;
-    if (operation === 'proxy.status') return reply({ selected: 'fixture', network_open: true });
+    if (operation === 'proxy.status') {
+      if (mode === 'offline' || (mode === 'reconnect' && !previous.includes('"proxy.status"'))) return process.exit(1);
+      return reply({ selected: 'fixture', network_open: mode !== 'closed' });
+    }
     if (operation === 'settings.get') return reply({ exit_policy: { mode: 'static', ip: '192.0.2.1', country_code: 'TW' } });
     if (operation === 'status') return reply({ location: { country_code: 'TW', ip: '192.0.2.1' }, safety: {
       gate: { mode: 'open', policy_verified: true, fault: false, until: new Date(Date.now() + 60000).toISOString() },
@@ -47,6 +50,7 @@ process.stdin.on('end', () => {
   }
   if (args[0] === 'run' && args[4] === 'cage-stop-review') return;
   console.log('CAGE_CLAUDE_JSONL_V1');
+  if (mode === 'lost-result') return;
   if (mode === 'error-details') {
     console.log(JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, api_error_status: 503,
       errors: ['Upstream connection failed', 'password="private-secret" api_key=private-key user=claude@example.invalid file=C:/Users/Private/debug.txt url=https://private.example/path Authorization: Bearer abc.def.secret'] }));

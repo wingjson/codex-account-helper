@@ -19,7 +19,7 @@ export function createTeamServer(local: AgentClient): McpServer {
     catch (error) { return { isError: true, content: [{ type: "text" as const, text: diagnostic(error instanceof Error ? error.message : String(error)) }] }; }
   };
   const greetings = new ClaudeCageAdapter();
-  server.registerTool("greet_cage", { description: "Send one short greeting through Account Helper in an existing Cage project. Call once per explicit greeting request. Never retry an uncertain result.", inputSchema: { root: z.string().describe("Saved account-helper configuration root with Cage enabled") } }, ({ root }) => result(async () => {
+  server.registerTool("greet_cage", { description: "Send one short greeting in conversational Taiwan Traditional Chinese through Account Helper. No Cage project is required or created. Call once per explicit greeting request. Never retry an uncertain result.", inputSchema: { root: z.string().describe("Saved account-helper configuration root with Cage enabled") } }, ({ root }) => result(async () => {
     const config = await local.getProjectConfig(root);
     const command = config?.settings.tools["claude-cage"];
     if (!config?.settings.enabled || !command) { throw new Error("该助手配置未启用 Cage。"); }

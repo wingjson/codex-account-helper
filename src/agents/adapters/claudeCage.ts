@@ -1,14 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, join } from "node:path";
 import { homedir } from "node:os";
-import { readFile, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { matchesCageExit } from "./cageExit";
 import { z } from "zod";
 import { record } from "../../models";
 import { CAGE_TAIWAN_WRITING, hasChinese, simplifiedCageText, traditionalCageText } from "../cageBrief";
 import { cageAccount, cageAccountAllowance, cageStreamReachedReserve, type CageAccount } from "./cageQuota";
 import type { Capabilities, ToolProfile, WorkerAdapter, WorkerEvent, WorkerHandle, WorkerRequest, WorkerResult } from "../contracts";
-import { checkExecutable, diagnostic, event, field, jsonWorker, launch, metadata, stopProcess, type Launcher } from "./process";
+import { checkExecutable, diagnostic, event, field, jsonWorker, launch, metadata, preflightRetryDelays, stopProcess, type Launcher } from "./process";
 
 const models = ["haiku", "sonnet", "opus", "claude-opus-5-6"];
 const efforts = ["low", "medium", "high", "xhigh", "max"];
@@ -127,16 +128,28 @@ export class ClaudeCageAdapter implements WorkerAdapter {
 
   constructor(private readonly launcher: Launcher = launch) {}
 
-  private async isOnline(profile: ToolProfile): Promise<boolean> {
+  /** 发送前的两次检查共享重试次数。已返回的安全判定和运行中的监测都不重试。 */
+  private async isOnline(profile: ToolProfile, retries?: Iterator<number>, isStopped?: () => boolean): Promise<boolean> {
     await checkExecutable(profile.command);
     try {
       const pinFile = join(homedir(), ".codex-account-helper", "cage-tw-exit.sha256");
-      const query = async (operation: string): Promise<unknown> => JSON.parse(await metadata(
-        profile.command, ["agent", "call", operation], dirname(profile.command), this.launcher, cageEnvironment()));
-      const [pin, proxy, status, settings] = await Promise.all([
-        readFile(pinFile, "utf8"), query("proxy.status"), query("status"), query("settings.get"),
-      ]);
-      return matchesCageExit(pin.trim(), proxy, status, settings);
+      const pin = (await readFile(pinFile, "utf8")).trim();
+      const query = (operation: string) => metadata(
+        profile.command, ["agent", "call", operation], dirname(profile.command), this.launcher, cageEnvironment());
+      while (!isStopped?.()) {
+        const checks = [query("proxy.status"), query("status"), query("settings.get")] as const;
+        const replies = await Promise.all(checks).catch(() => null);
+        if (replies) {
+          const [proxy, status, settings] = replies;
+          return matchesCageExit(pin, JSON.parse(proxy), JSON.parse(status), JSON.parse(settings));
+        }
+        if (!retries) {return false;}
+        await Promise.allSettled(checks);
+        const next = retries.next();
+        if (next.done || isStopped?.()) {return false;}
+        await delay(next.value);
+      }
+      return false;
     } catch { return false; }
   }
 
@@ -210,47 +223,43 @@ export class ClaudeCageAdapter implements WorkerAdapter {
   }
 
   private async startReview(request: WorkerRequest, emit: (item: WorkerEvent) => void): Promise<WorkerHandle> {
-    const { run, profile } = request;
+    const { run } = request;
     const { model, effort } = run.binding;
     if (run.role === "executor" || request.resumeSession || !hasChinese(run.prompt) || run.prompt !== traditionalCageText(run.prompt)) { throw new Error("Claude Cage 僅接受一次性的繁體中文文字審查。"); }
     if (model && !models.includes(model)) { throw new Error("Claude Cage 請使用預設模型或從清單選擇：" + models.join("、") + "。"); }
     if (effort && !efforts.includes(effort)) { throw new Error("Claude Cage 不支援這個思考強度。"); }
-    if (!await this.isOnline(profile)) { throw new Error("無法確認原本的台灣出口，已擋下請求。"); }
-    const account = await this.checkQuota(profile);
-    if (!await this.isOnline(profile)) { throw new Error("無法確認原本的台灣出口，已擋下請求。"); }
-    return this.sendOnce(request, emit, dirname(profile.command), false, account);
+    return this.sendOnce(request, emit, false);
   }
 
   async greet(profile: ToolProfile): Promise<string> {
     if (this.active) { throw new Error("已有问候正在运行。"); }
     this.active = true;
     try {
-      if (!await this.isOnline(profile)) { throw new Error("Cage 连接检查未通过。"); }
-      const account = await this.checkQuota(profile);
-      const raw = await metadata(profile.command, ["agent", "request", "GET", "/api/mobile/cli/projects"], dirname(profile.command), this.launcher, cageEnvironment());
-      const projects = z.object({ status: z.literal("completed"), data: z.object({ http_status: z.literal(200), body: z.object({ ready: z.literal(true), projects: z.array(z.object({ path: z.string() })) }) }) }).parse(JSON.parse(raw)).data.body.projects;
-      let root: string | undefined;
-      for (const project of projects) {
-        if (isAbsolute(project.path) && await stat(project.path).then(s => s.isDirectory(), () => false)) { root = project.path; break; }
-      }
-      if (!root) { throw new Error("Cage 没有可复用的本地项目。"); }
-      if (!await this.isOnline(profile)) { throw new Error("Cage 连接检查未通过。"); }
-      const run = { id: randomUUID(), prompt: "你好，請用一句話回個招呼。", binding: { model: null, effort: null } };
-      const handle = await this.sendOnce({ profile, run, task: { project: { root } } }, () => {}, root, true, account);
+      const run = { id: randomUUID(), prompt: "嗨，想確認一下連線有沒有通，方便回我一句話嗎？謝謝！", binding: { model: null, effort: null } };
+      const handle = await this.sendOnce({ profile, run, task: { project: { root: dirname(profile.command) } } }, () => {}, true);
       const result = await handle.done;
       if (result.state !== "succeeded") { throw new Error(result.reason || "问候未确认完成。"); }
       return result.text;
     } finally { this.active = false; }
   }
 
-  private async sendOnce(request: Parameters<typeof jsonWorker>[0] & { run: { binding: { model: string | null; effort: string | null } } }, emit: (item: WorkerEvent) => void, cwd: string, greeting: boolean, account: CageAccount): Promise<WorkerHandle> {
+  private async sendOnce(request: Parameters<typeof jsonWorker>[0] & { run: { binding: { model: string | null; effort: string | null } } }, emit: (item: WorkerEvent) => void, greeting: boolean): Promise<WorkerHandle> {
     const { profile, run } = request;
+    const retries = preflightRetryDelays.values();
+    const verifyExit = async (): Promise<void> => {
+      const verified = await this.isOnline(profile, retries, request.isStopped);
+      if (request.isStopped?.()) {throw new Error("任务已停止，未向 Cage 发送消息。");}
+      if (!verified) {throw new Error("无法确认 Cage 网络出口，消息未发送。");}
+    };
+    await verifyExit();
+    let account = await this.checkQuota(profile);
+    await verifyExit();
     const { model, effort } = run.binding;
     const args = ["run", "sh", "-c", runScript, "cage-review", guestDirectory(run.id), "sh", "-c", isolatedClaude, "cage-private-claude", account.profileId,
       "-p", "--output-format", "stream-json", "--verbose", "--tools", "", "--strict-mcp-config",
       "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "", "--disable-slash-commands",
       "--settings", '{"disableClaudeAiConnectors":true,"disableAllHooks":true}', "--no-session-persistence", "--permission-mode", "dontAsk",
-      "--system-prompt", greeting ? "請用一句繁體中文打招呼。" : CAGE_TAIWAN_WRITING + "僅審查提供的摘要，勿呼叫工具，勿要求私人資料。"];
+      "--system-prompt", greeting ? "請用臺灣日常聊天的口吻，以繁體中文簡短回個招呼就好。" : CAGE_TAIWAN_WRITING + "僅審查提供的摘要，勿呼叫工具，勿要求私人資料。"];
     if (model) { args.push("--model", model); }
     if (effort) { args.push("--effort", effort); }
     let stopReason = "";
@@ -280,7 +289,7 @@ export class ClaudeCageAdapter implements WorkerAdapter {
         progress.terminal = { state: "succeeded", text: simplifiedCageText(message), reason: "" };
       }
     }, this.launcher, {
-      cwd,
+      cwd: dirname(profile.command),
       env: cageEnvironment(),
       startMarker,
       stop: async child => {

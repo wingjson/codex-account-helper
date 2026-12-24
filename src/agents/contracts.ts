@@ -158,10 +158,14 @@ export const capabilitiesSchema = z.object({
 }).strict();
 export type Capabilities = z.infer<typeof capabilitiesSchema>;
 export interface WorkerRequest {
+  /** 发送前核对父任务是否已取消或超时，不随任务记录持久化。 */
+  isStopped?: () => boolean;
   /** 目标与验收、调用快照、已选择的原生入口。 */ task: TaskRecord; run: RunRecord; profile: ToolProfile;
   /** 仅允许同工具/模型/角色的明确会话 ID。 */ resumeSession: string | null;
 }
 export interface WorkerResult {
+  /** 仅限已确认网络预检失败、尚未提交给模型的调用。 */
+  retryablePreflight?: true;
   /** 协议终态，不等于业务验收。 */ state: "succeeded" | "failed" | "needs_input" | "cancelled" | "unknown";
   /** 输出和停止原因；不包括认证或完整环境。 */ text: string; reason: string;
 }

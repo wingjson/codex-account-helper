@@ -7,6 +7,8 @@ import { record } from "../../models";
 import type { WorkerEvent, WorkerHandle, WorkerRequest, WorkerResult } from "../contracts";
 
 export type Launcher = (command: string, args: string[], options: SpawnOptionsWithoutStdio) => ChildProcessWithoutNullStreams;
+/** 仅供确认尚未发送的连接预检使用，单位为毫秒。 */
+export const preflightRetryDelays = [1000, 2000] as const;
 const ownerBirth = Math.round(Date.now() - process.uptime() * 1000);
 export const launch: Launcher = (command, args, options) => process.platform === "win32"
   ? spawn(join(__dirname, "worker-guard.exe"), ["--job", options.env?.["CODEX_TEAM_JOB_ID"] ?? randomUUID(), "--owner", String(process.pid), "--birth", String(ownerBirth), command, ...args], { ...options, stdio: "pipe" })
@@ -89,8 +91,9 @@ interface JsonWorkerRuntime {
 }
 
 /** 驱动 CLI JSONL；输入调用/argv/解码器/事件回调；返回拥有进程的句柄；启动错误抛出，协议失败成为结果。 */
-export async function jsonWorker(request: { profile: WorkerRequest["profile"]; task: { project: { root: string } }; run: Pick<WorkerRequest["run"], "id" | "prompt"> }, args: string[], decode: (value: unknown, state: JsonProgress) => void, launcher: Launcher, runtime?: JsonWorkerRuntime): Promise<WorkerHandle> {
+export async function jsonWorker(request: Pick<WorkerRequest, "profile" | "isStopped"> & { task: { project: { root: string } }; run: Pick<WorkerRequest["run"], "id" | "prompt"> }, args: string[], decode: (value: unknown, state: JsonProgress) => void, launcher: Launcher, runtime?: JsonWorkerRuntime): Promise<WorkerHandle> {
   await checkExecutable(request.profile.command);
+  if (request.isStopped?.()) {throw new Error("任务已停止，未启动工具。");}
   const child = launcher(request.profile.command, args, {
     cwd: runtime?.cwd ?? request.task.project.root, windowsHide: true, detached: true,
     env: { ...(runtime?.env ?? process.env), CODEX_TEAM_JOB_ID: request.run.id, ...(!runtime && request.profile.codexHome ? { CODEX_HOME: request.profile.codexHome } : {}) },

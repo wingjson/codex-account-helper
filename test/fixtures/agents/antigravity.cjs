@@ -18,6 +18,17 @@ if (!args.includes('acp')) {
     const prompt = request.message.content;
     loaded = args.includes('--conversation') ? args[args.indexOf('--conversation') + 1] : null;
     config.mode = args[args.indexOf('--mode') + 1]; report();
+    if (prompt.includes('CHECK_NETWORK') && !args.includes('--reconnected')) {
+      const error = 'Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": ' +
+        (prompt.includes('NO_AUTH') ? '401 Unauthorized' : 'EOF');
+      const usage = { input_tokens: prompt.includes('USED') ? 1 : 0, output_tokens: 0, total_tokens: 0 };
+      if (prompt.includes('STARTED')) output({ event: 'init', conversation_id: 'existing' });
+      if (prompt.includes('TOOL')) output({ event: 'step_update', step_update: { step_type: 'tool' } });
+      output({ event: 'result', result: { status: 'ERROR', error, usage: prompt.includes('NO_USAGE') ? undefined : usage,
+        response: prompt.includes('PARTIAL') ? 'partial' : '' } });
+      if (prompt.includes('LATE')) output({ event: 'init', conversation_id: 'late' });
+      return;
+    }
     output({ event: 'init', conversation_id: loaded || 'review-session', init: { model: 'gemini-review' } });
     if (prompt.includes('LONG')) { setInterval(() => {}, 1000); return; }
     if (prompt.includes('CLOSE_EARLY')) return;
