@@ -58,13 +58,16 @@ function interruptedReview(run: RunRecord): boolean {
   catch {return true;}
 }
 
-/** Compare repeat findings from the same reviewer across attempts. */
+/** 同一审查者在相同产物上再次指出同一阻塞问题就停止，忽略建议和证据措辞的变化。 */
 function repeatedBlock(task: TaskRecord): boolean {
   return reviewRoles.some(role => {
     const [current, older] = task.runs.filter(run => run.role === role && run.state === "succeeded").slice(-2).reverse();
-    if (!current || !older || !current.findings.some(finding => finding.severity === "blocking")) { return false; }
+    if (!current || !older) {return false;}
     const artifact = task.runs.find(run => run.id === current.afterRunId)?.artifactId;
-    return !!artifact && artifact === task.runs.find(run => run.id === older.afterRunId)?.artifactId && JSON.stringify(current.findings) === JSON.stringify(older.findings);
+    if (!artifact || artifact !== task.runs.find(run => run.id === older.afterRunId)?.artifactId) {return false;}
+    return current.findings.some(issue => issue.severity === "blocking" && older.findings.some(previous =>
+      previous.severity === "blocking" && previous.criterionId === issue.criterionId && previous.description.trim() === issue.description.trim()
+    ));
   });
 }
 
@@ -191,12 +194,19 @@ export class AgentRunner {
       const command = await resolveExtensionCommand(binding.tool, configuredCommand);
       const home = homeKey(process.env["CODEX_HOME"] ?? join(homedir(), ".codex"));
       if (binding.tool === "codex" && this.barriers.has(home)) {throw new Error("正在切换 Codex 账号，暂不接受新 Codex 调用。");}
-      const count = task.runs.filter(run => run.role === "executor" && !run.authPaused && !run.executionNotStarted).length;
       if ((input.role === "executor" || input.role === "scriptExecutor") && task.planReview) {
         const latest = latestPlanningRuns(task).at(-1);
         if (latest?.state !== "succeeded" || task.planApproval?.reviewRunId !== latest.id) {throw new Error("最新规划互审尚未成功完成并由总负责人 定稿，不能启动执行。");}
       }
-      if (input.role === "executor" && count >= task.limits.reworks + 1) {throw new Error(`已达到本任务返工上限（已计入 ${count} 次，含首次执行），请汇报现状，不能继续自动尝试。`);}
+      if (role === "executor") {
+        // 返工次数按下一次执行时的项目设置判断，两个时限始终沿用任务创建时的值。
+        const { runMinutes, taskMinutes } = task.limits;
+        task.limits = { ...config.settings.limits, runMinutes, taskMinutes };
+        const count = task.runs.filter(run => run.role === "executor" && !run.authPaused && !run.executionNotStarted).length;
+        if (!task.limits.unlimitedReworks && count > task.limits.reworks) {
+          throw new Error(`已达到本任务返工上限（已返工 ${count - 1} 轮，上限 ${task.limits.reworks} 轮）。请汇报进度。用户调高上限或勾选不限返工次数后，可用最新配置继续原任务。`);
+        }
+      }
       const elapsed = task.runs.reduce((sum, run) => sum + Math.max(0, (run.endedAt ?? this.clock()) - run.startedAt), 0);
       if (task.limits.taskMinutes > 0 && elapsed >= task.limits.taskMinutes * 60000) {throw new Error("已达到任务累计时间上限。");}
       if (input.role === "reviewer" || input.role === "reviewer2" || input.coordinatorStage === "accept") {

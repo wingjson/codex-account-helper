@@ -23,6 +23,42 @@ async function setup(){
  return {window,messages,element,deliver,change,state};
 }
 describe('real collaboration form script',()=>{
+ it('saves a larger limit, toggles unlimited reworks independently and restores the saved number',async()=>{
+  const {element,deliver,state,messages}=await setup();
+  element('tab-team').click();deliver(state());
+  const input=element('team-reworks') as HTMLInputElement;
+  const unlimited=element('team-unlimited-reworks') as HTMLInputElement;
+  expect(input.hasAttribute('max')).toBe(false);
+  expect(unlimited.checked).toBe(false);
+  for(const invalid of ['', '-1', '2.5', '9007199254740992']){
+   input.value=invalid;element('team-save').click();
+   expect(messages.some(m=>m.type==='team_save')).toBe(false);
+   expect(element('team-notice').textContent).toContain('返工');
+  }
+  input.value='12';unlimited.click();
+  expect(input.disabled).toBe(true);
+  expect(element('team-draft').textContent).toContain('未保存');
+  element('team-save').click();
+  const limits={reworks:12,unlimitedReworks:true,runMinutes:30,taskMinutes:90};
+  expect(messages.findLast(m=>m.type==='team_save')).toMatchObject({settings:{limits}});
+  const saved=state(2);Object.assign(saved.config.settings,{limits});
+  deliver({...saved,type:'team_saved'});
+  expect(unlimited.checked).toBe(true);expect(input.disabled).toBe(true);
+  unlimited.click();expect(input.disabled).toBe(false);expect(input.value).toBe('12');
+  element('team-save').click();
+  expect(messages.findLast(m=>m.type==='team_save')?.settings).toMatchObject({limits:{reworks:12,runMinutes:30,taskMinutes:90}});
+  expect(messages.findLast(m=>m.type==='team_save')?.settings).not.toMatchObject({limits:{unlimitedReworks:true}});
+ });
+ it('keeps zero reworks distinct from unlimited after changing projects',async()=>{
+  const {element,deliver,state,messages}=await setup();
+  element('tab-team').click();
+  const saved=state();Object.assign(saved.config.settings.limits,{unlimitedReworks:true});deliver(saved);
+  const other=state();other.root='C:/other';other.config.settings.limits.reworks=0;deliver(other);
+  expect((element('team-unlimited-reworks') as HTMLInputElement).checked).toBe(false);
+  expect((element('team-reworks') as HTMLInputElement).disabled).toBe(false);
+  element('team-save').click();
+  expect(messages.findLast(m=>m.type==='team_save')).toMatchObject({settings:{limits:{reworks:0}}});
+ });
  it('restores and saves any coordinator together with a Codex or Antigravity Cage editor',async()=>{
   const {messages,element,deliver,change,state}=await setup();element('tab-team').click();
   const saved=state();Object.assign(saved.paths,{antigravity:'C:/native/agy.exe','claude-cage':'C:/native/cage.exe'});

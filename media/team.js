@@ -4,6 +4,8 @@
   let root = "", revision = 0, dirty = false, busy = false, active = false, forceReload = false, serial = 0, paths = {};
   const capabilities = new Map(), requests = new Map();
   const value = id => byId(id).value.trim();
+  const reworks = byId("team-reworks"), unlimited = byId("team-unlimited-reworks");
+  const validReworks = () => reworks.value !== "" && Number.isSafeInteger(Number(reworks.value)) && Number(reworks.value) >= 0;
   const notice = (text, error = false) => { byId("team-notice").textContent = text; byId("team-notice").classList.toggle("error", error); };
   const changed = () => { dirty = true; byId("team-draft").textContent = "有未保存的修改"; };
   const lock = locked => {
@@ -101,7 +103,10 @@
       const effort = byId(`team-${role}-effort`); effort.replaceChildren(); const option = element("option", "", binding?.effort ?? "沿用工具默认"); option.value = binding?.effort ?? ""; effort.append(option);
       byId(`team-${role}-instructions`).value = binding?.instructions ?? ""; applyCapabilities(role);
     }
-    byId("team-reworks").value = settings.limits.reworks; byId("team-run-minutes").value = settings.limits.runMinutes; byId("team-task-minutes").value = settings.limits.taskMinutes;
+    reworks.defaultValue = reworks.value = String(settings.limits.reworks);
+    unlimited.checked = settings.limits.unlimitedReworks === true;
+    reworks.disabled = unlimited.checked;
+    byId("team-run-minutes").value = settings.limits.runMinutes; byId("team-task-minutes").value = settings.limits.taskMinutes;
     byId("team-node").textContent = paths.node ? `独立宿主 Node：${paths.node}` : "未发现原生 Node 22.13+，请设置 codexAccountHelper.nodeExecutable。";
     dirty = false; byId("team-draft").textContent = "设置按项目保存，新对话继续使用。";
     for (const role of roles) probe(value(`team-${role}-tool`)); preview();
@@ -144,12 +149,18 @@
     for (const name of ["model", "instructions"]) byId(`team-${role}-${name}`).oninput = changed;
   }
   for (const id of ["team-reworks", "team-run-minutes", "team-task-minutes"]) byId(id).oninput = changed;
+  unlimited.onchange = () => {
+    if (unlimited.checked && !validReworks()) reworks.value = reworks.defaultValue;
+    reworks.disabled = unlimited.checked;
+    changed();
+  };
   for (const tool of tools) { byId(`team-path-${tool}`).oninput = changed; byId(`team-path-${tool}`).onchange = () => { changed(); probe(tool); }; }
   for (const button of document.querySelectorAll("[data-team-tool]")) button.onclick = () => send("team_pick_tool", { tool: button.dataset.teamTool });
   byId("team-save").onclick = () => {
     if (!root || busy) return;
+    if (!validReworks()) { notice("返工轮数请填写 0 或正整数，或勾选不限返工次数。", true); reworks.focus(); return; }
     const binding = role => { const tool = value(`team-${role}-tool`); return tool ? { tool, model: value(`team-${role}-model`) || null, effort: value(`team-${role}-effort`) || null, instructions: byId(`team-${role}-instructions`).value } : null; };
-    const settings = { enabled: byId("team-enabled").checked, coordinator: binding("coordinator"), cageEditor: binding("cageEditor"), planReviewer: binding("planReviewer"), planReviewer2: binding("planReviewer2"), executor: binding("executor"), scriptExecutor: binding("scriptExecutor"), reviewer: binding("reviewer"), reviewer2: binding("reviewer2"), tools: Object.fromEntries(tools.map(tool => [tool, pathFor(tool) || null])), limits: { reworks: Number(byId("team-reworks").value), runMinutes: Number(byId("team-run-minutes").value), taskMinutes: Number(byId("team-task-minutes").value) } };
+    const settings = { enabled: byId("team-enabled").checked, coordinator: binding("coordinator"), cageEditor: binding("cageEditor"), planReviewer: binding("planReviewer"), planReviewer2: binding("planReviewer2"), executor: binding("executor"), scriptExecutor: binding("scriptExecutor"), reviewer: binding("reviewer"), reviewer2: binding("reviewer2"), tools: Object.fromEntries(tools.map(tool => [tool, pathFor(tool) || null])), limits: { reworks: Number(reworks.value), ...(unlimited.checked ? { unlimitedReworks: true } : {}), runMinutes: Number(byId("team-run-minutes").value), taskMinutes: Number(byId("team-task-minutes").value) } };
     if (settings.enabled && !settings.executor) { notice("请先选择执行者，再启用协作。", true); return; }
     for (const role of roles) {
       const { levels } = roleCapabilities(role), selectedEffort = settings[role]?.effort;

@@ -190,6 +190,70 @@ describe('owned collaboration tasks',()=>{
   const review=await runner.runRole({taskId:task.id,stepKey:'review',role:'reviewer',afterRunId:run.id,prompt:'review C1',expectedRevision:1});await finished(runner,task.id,review.id);
   await expect(runner.runRole({taskId:task.id,stepKey:'repeat-review',role:'reviewer',afterRunId:run.id,prompt:'review again',expectedRevision:1})).rejects.toThrow(/审查/);
  });
+ it('raises the cap on an existing task without resetting executions, time limits or idempotency',async()=>{
+  const {runner,task,root,store,config}=await setup({reworks:0});
+  const step={taskId:task.id,role:'executor' as const,prompt:'implement C1',expectedRevision:1};
+  const first=await runner.runRole({...step,stepKey:'initial'});await finished(runner,task.id,first.id);
+  await expect(runner.runRole({...step,stepKey:'blocked'})).rejects.toThrow('返工上限');
+  const saved=await store.saveProjectConfig(root,{...config.settings,limits:{reworks:7,runMinutes:0,taskMinutes:0}},1);
+  await expect(runner.runRole({...step,stepKey:'stale'})).rejects.toThrow('配置已变化');
+  expect((await runner.runRole({...step,stepKey:'initial'})).id).toBe(first.id);
+  for(let n=1;n<=7;n++){
+   const run=await runner.runRole({...step,stepKey:`fix-${n}`,expectedRevision:saved.revision});
+   expect((await finished(runner,task.id,run.id)).state).toBe('succeeded');
+  }
+  await expect(runner.runRole({...step,stepKey:'extra',expectedRevision:saved.revision})).rejects.toThrow('返工上限');
+  const record=await store.task(task.id);
+  expect(record.limits).toEqual({...task.limits,reworks:7});
+  expect(record.runs).toHaveLength(8);
+ });
+ it('can lift and restore a limit without forgetting past work or reopening an accepted task',async()=>{
+  const {runner,task,root,store,config}=await setup({reworks:0});
+  const saved=await store.saveProjectConfig(root,{...config.settings,limits:{...task.limits,unlimitedReworks:true}},1);
+  const step={taskId:task.id,role:'executor' as const,prompt:'implement C1',expectedRevision:saved.revision};
+  let afterRunId='';
+  for(let n=0;n<9;n++){
+   const run=await runner.runRole({...step,stepKey:`execute-${n}`});
+   expect((await finished(runner,task.id,run.id)).state).toBe('succeeded');afterRunId=run.id;
+  }
+  expect((await store.task(task.id)).limits.unlimitedReworks).toBe(true);
+  const restored=await store.saveProjectConfig(root,config.settings,saved.revision);
+  await expect(runner.runRole({...step,stepKey:'over',expectedRevision:restored.revision})).rejects.toThrow('返工上限');
+  const review=await runner.runRole({...step,role:'reviewer',prompt:'check C1',afterRunId,stepKey:'review',expectedRevision:restored.revision});
+  await finished(runner,task.id,review.id);
+  const lifted=await store.saveProjectConfig(root,saved.settings,restored.revision);
+  await runner.closeTask({taskId:task.id,status:'succeeded',evidence:[{criterionId:'C1',status:'passed',evidence:'current artifact reviewed'}]});
+  await expect(runner.runRole({...step,stepKey:'again',expectedRevision:lifted.revision})).rejects.toThrow('已经结束');
+ });
+ it('keeps the original elapsed time cap when the rework count becomes unlimited',async()=>{
+  let now=Date.now();
+  const {runner,task,root,store,config,release}=await setup({clock:()=>now,hold:true,taskMinutes:1});
+  const step={taskId:task.id,role:'executor' as const,prompt:'implement C1',expectedRevision:1};
+  const first=await runner.runRole({...step,stepKey:'first'});await runner.getRun(task.id,first.id);
+  const saved=await store.saveProjectConfig(root,{...config.settings,limits:{...task.limits,unlimitedReworks:true,taskMinutes:0}},1);
+  now+=61000;release({state:'succeeded',text:'done',reason:''});await finished(runner,task.id,first.id);
+  await expect(runner.runRole({...step,stepKey:'over-time',expectedRevision:saved.revision})).rejects.toThrow('累计时间上限');
+ });
+ it.each([
+  {sameArtifact:true,sameIssue:true,stop:true},
+  {sameArtifact:false,sameIssue:true,stop:false},
+  {sameArtifact:true,sameIssue:false,stop:false},
+ ])('stops only a repeated blocker on unchanged output even when unlimited %j',async({sameArtifact,sameIssue,stop})=>{
+  const issue={criterionId:'C1',severity:'blocking' as const,description:'unhandled empty input',evidence:'work.txt'};
+  const suggestion={...issue,severity:'suggestion' as const,description:'clarify usage'};
+  const second={...issue,description:sameIssue?issue.description:'invalid error message',evidence:'work.txt line 3'};
+  const {runner,task,root,store,config}=await setup({sameArtifact,reviewSequence:[[issue],[suggestion,second]]});
+  const saved=await store.saveProjectConfig(root,{...config.settings,limits:{...task.limits,unlimitedReworks:true}},1);
+  const step={taskId:task.id,role:'executor' as const,prompt:'implement C1',expectedRevision:saved.revision};
+  for(let n=0;n<2;n++){
+   const run=await runner.runRole({...step,stepKey:`execute-${n}`});await finished(runner,task.id,run.id);
+   const review=await runner.runRole({...step,role:'reviewer',prompt:'review',stepKey:`review-${n}`,afterRunId:run.id});
+   await finished(runner,task.id,review.id);
+  }
+  const next=runner.runRole({...step,stepKey:'third'});
+  if(stop)await expect(next).rejects.toThrow('相同阻塞意见');
+  else expect((await finished(runner,task.id,(await next).id)).state).toBe('succeeded');
+ });
  it('enforces two reworks and requires evidence before marking criteria passed',async()=>{
   const {runner,task}=await setup();
   for(let i=0;i<3;i++){const run=await runner.runRole({taskId:task.id,stepKey:`execute-${i}`,role:'executor',prompt:'implement C1',expectedRevision:1});await finished(runner,task.id,run.id);}

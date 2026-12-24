@@ -17,7 +17,8 @@ export type RoleBinding = z.infer<typeof roleSchema>;
 /** Antigravity 原生模型 ID 中独立的 Neon 名称段，也兼容旧设置里的 neon。 */
 export const neonModelPattern = /(?:^|[-_])neon(?:$|[-_])/i;
 export const limitsSchema = z.object({
-  reworks: z.number().int().min(0).max(5).describe("初次执行之后最多返工轮数"),
+  reworks: z.number().int().min(0).describe("首次执行后的返工上限，0 表示不返工。勾选不限返工次数后保留此值。"),
+  unlimitedReworks: z.boolean().optional().describe("仅为 true 时不限执行返工次数，未设置时按 reworks 限制。"),
   runMinutes: z.number().int().min(0).max(120).describe("单次运行时限，分钟；0 表示不限时，默认 0"),
   taskMinutes: z.number().int().min(0).max(240).describe("任务累计运行时限，分钟；0 表示不限时，默认 0"),
 }).strict();

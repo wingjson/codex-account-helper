@@ -1,6 +1,6 @@
 ---
 name: codex-team
-description: Read a project's saved executor, planning peer and code reviewer configuration for coding requests. Use the saved coordinator for planning and final decisions; use read-only planning peer review when useful, finalize the plan, then automatically follow execution, review and bounded rework.
+description: Read a project's saved executor, planning peer and code reviewer configuration for coding requests. Use the saved coordinator for planning and final decisions; use read-only planning peer review when useful, finalize the plan, then follow execution, review and rework under the project's current limits.
 ---
 <!-- codex-account-helper:managed-team-skill -->
 
@@ -18,7 +18,7 @@ description: Read a project's saved executor, planning peer and code reviewer co
 8. 执行后先核对本次完整实际差异，包括新增、修改和删除文件，以及 scope 外和他人模块的变动；与任务开始时基线比较，不能把原有脏修改算作本轮。发现范围外变动先停止验收，说明事实并交由你判断必要性，不自动回滚用户文件。task.scope 是业务范围提示和局部产物快照，不是文件系统白名单，不能声称它全面拦住终端写入或主对话的操作。
 9. 按顺序对同一执行产物调用已配置的 reviewer 和 reviewer2，均传入相同的 afterRunId。总负责人 核对意见并决定验收。
    使用 Claude Cage 审规划或代码时，只传脱敏的 cageBrief。宿主先用 settings.cageEditor 配置的 Codex 或 Antigravity 润色（空值默认 Codex），再复查隐私后发送。润色失败、结果未知或脱敏校验失败时保留原运行状态，待核实后处理。用台湾软件团队日常沟通的自然繁体中文商量，例如「這次想請你幫忙看一下……，有哪些地方要再確認？」。验收条件用 C1、C2 等代号。省略用户的所在地、时区、地址、可定位的细节，以及账户、凭据、路径、主机名、原始文件、链接和完整上下文。禁止推测或询问用户位置。Cage 只看摘要，由总负责人 在本机核实，并将结果整理成简体中文给用户。
-10. 必要返工自动交回配置执行者，同工具/模型/角色优先按原 resumeRunId 续接。先读取最新配置，新设置用于新调用，中断评审的续接沿用原角色配置；不干预在跑工作。默认不限运行时间（分钟为 0），只有用户已设的正数分钟才启用时限；默认最多两轮执行返工，规划轮数单独计算。仅当助手确认执行前失败并返回 executionNotStarted 时，该次失败不占执行次数。不得单凭错误文字或空输出重发。达到验收即停；权限/认证阻塞、重复失败、unknown 或已启用的上限如实汇报，不新建任务绕过。
+10. 必要返工自动交回配置执行者，同工具/模型/角色优先按原 resumeRunId 续接。先读取最新配置，新设置用于新调用，中断评审的续接沿用原角色配置；不干预在跑工作。单次和累计时限在任务创建时确定，0 分钟表示不限时。未结束的任务从下一次执行起使用最新的 settings.limits.reworks，默认 2 轮，0 表示只执行首次。只有 unlimitedReworks 为 true 时不限返工次数。保留已用次数，规划互审单独计数。仅当助手确认执行前失败并返回 executionNotStarted 时，该次失败不占执行次数。不得单凭错误文字或空输出重发。每轮核对实际进展。验收通过即停。遇到重复失败且无进展、权限或认证阻塞、unknown 或已启用的上限时停止并如实汇报。用户调高上限后可用最新配置继续未结束的原任务，不得新建任务绕过限制。
 11. `close_task` 为每个验收 ID 提供 passed/failed/not_run 及真实证据。退出码 0、执行者声称完成或代码已写完都不等于验收通过。明确区分本轮改动、已有改动、本地验证、用户手测、提交和推送；未做的写 not_run。
 12. 主会话重载/中断后先查保存的 taskId/runId 和定稿记录，不重复派发。新对话只继承配置；用户明确续接时用 `list_tasks` 识别原任务，有歧义再问，不自动挑最近一项。已定稿记录的相同请求可安全重试；不能改写已被执行者使用的方案。
 

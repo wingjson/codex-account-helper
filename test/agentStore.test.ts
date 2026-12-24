@@ -30,6 +30,12 @@ describe('project roles', () => {
     expect((await store.getProjectConfig(root))?.settings.limits).toEqual(saved.settings.limits);
     await expect(store.saveProjectConfig(root,{...values(),limits:{reworks:2,runMinutes:-1,taskMinutes:0}},1)).rejects.toThrow();
   });
+  it('remembers a custom rework count even when the user enables unlimited reworks', async () => {
+    const { root, store } = await setup();
+    const limits = { ...values().limits, reworks: 99, unlimitedReworks: true };
+    await store.saveProjectConfig(root, { ...values(), limits }, 0);
+    expect((await store.getProjectConfig(root))?.settings.limits).toEqual(limits);
+  });
   it('uses physical project identity across junctions, not window identity', async () => {
     const { base, root } = await setup();
     const alias = join(base, 'alias');
@@ -58,7 +64,10 @@ describe('project roles', () => {
     const { root, store } = await setup();
     await expect(store.saveProjectConfig(root, { ...values(), token: 'never-persist' }, 0)).rejects.toThrow();
     await expect(store.saveProjectConfig(root, { ...values(), executor: { ...values().executor, command: 'echo bad' } }, 0)).rejects.toThrow();
-    await expect(store.saveProjectConfig(root, { ...values(), limits: { reworks: 99, runMinutes: 30, taskMinutes: 90 } }, 0)).rejects.toThrow();
+    for (const reworks of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, null]) {
+      await expect(store.saveProjectConfig(root, { ...values(), limits: { ...values().limits, reworks } }, 0)).rejects.toThrow();
+    }
+    await expect(store.saveProjectConfig(root, { ...values(), limits: { ...values().limits, unlimitedReworks: 'false' } }, 0)).rejects.toThrow();
     await expect(store.saveProjectConfig(root, { ...values(), executor: null }, 0)).rejects.toThrow();
     expect(await store.getProjectConfig(root)).toBeNull();
   });

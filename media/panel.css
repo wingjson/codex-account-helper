@@ -690,7 +690,16 @@ footer {
 .team-advanced summary,.team-integration summary { cursor:pointer; font-size:12px; color:var(--muted); }
 .team-advanced[open]>p,.team-integration[open]>p { margin:12px 0; }
 .team-limits { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px; margin:15px 0 20px; }
-#team-pane .team-limits input { width:72px; display:block; }
+.team-limits label>span,#team-pane .team-unlimited { display:flex; align-items:center; gap:7px; margin-top:6px; white-space:nowrap; }
+#team-pane .team-limits input[type="number"] { width:120px; min-width:0; }
+#team-pane .team-unlimited input { margin:0; }
+#team-reworks:disabled { opacity:.55; }
+@media(max-width:480px) {
+  .team-limits { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .team-limits>div { grid-column:1/-1; display:flex; align-items:end; gap:14px; }
+  .team-limits>div>label:first-child { min-width:0; }
+  #team-pane .team-unlimited { padding-bottom:8px; }
+}
 .team-tool-path { margin:12px 0; }
 .team-tool-path>span { display:flex; gap:8px; margin-top:5px; }
 .team-tool-path>span>input { min-width:0; flex:1; font-size:11px !important; }
