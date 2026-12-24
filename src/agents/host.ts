@@ -12,7 +12,7 @@ import { CodexAdapter } from "./adapters/codex";
 import { GrokAdapter } from "./adapters/grok";
 import { AntigravityAdapter } from "./adapters/antigravity";
 import { diagnostic } from "./adapters/process";
-import { resolveCodexCommand } from "./paths";
+import { resolveExtensionCommand } from "./paths";
 import { finalizePlanInputSchema, runInputSchema, taskInputSchema, toolSchema, type ToolId, type WorkerAdapter } from "./contracts";
 import { endpoint, localToken, requestSchema, barrierSchema, hostBuild, type Method } from "./ipc";
 
@@ -45,7 +45,7 @@ export async function startAgentHost(options: HostOptions): Promise<HostControl>
       case "get_config": return store.getProjectConfig(rootSchema.parse(params).root);
       case "list_projects": return (await store.projectConfigs()).map(config => ({project:config.project,enabled:config.settings.enabled}));
       case "save_config": { const p = z.object({ root: z.string(), settings: z.unknown(), expectedRevision: z.number().int().nonnegative() }).strict().parse(params); return store.saveProjectConfig(p.root, p.settings, p.expectedRevision); }
-      case "capabilities": { const p = z.object({ tool: toolSchema, command: z.string().min(1), codexHome: z.string().optional() }).strict().parse(params); const command = p.tool === "codex" ? await resolveCodexCommand(p.command) : p.command; return adapters[p.tool].probe({ command, ...(p.codexHome ? { codexHome: p.codexHome } : {}) }); }
+      case "capabilities": { const p = z.object({ tool: toolSchema, command: z.string().min(1), codexHome: z.string().optional() }).strict().parse(params); const command = await resolveExtensionCommand(p.tool, p.command); return adapters[p.tool].probe({ command, ...(p.codexHome ? { codexHome: p.codexHome } : {}) }); }
       case "create_task": return runner.createTask(taskInputSchema.parse(params));
       case "run_role": return runner.runRole(runInputSchema.parse(params));
       case "finalize_plan": return runner.finalizePlan(finalizePlanInputSchema.parse(params));

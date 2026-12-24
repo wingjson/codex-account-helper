@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { AgentPanel, teamMarkup } from '../src/agents/panel';
 import { AgentClient } from '../src/agents/client';
+import { claudeModels } from '../src/agents/adapters/claudeModels';
 import { startAgentHost } from '../src/agents/host';
 import type { RoleBinding } from '../src/agents/contracts';
 const windows:Window[]=[];
@@ -183,24 +184,32 @@ describe('real collaboration form script',()=>{
   expect(tasks[1]?.querySelector('p.hint')?.textContent).toMatch(/^执行 · codex/);
   expect(tasks[2]?.querySelector('p.hint')?.textContent).toMatch(/^審查者一 · grok/);
  });
- it('lets the second planning reviewer pin Cage Opus 5.6 without changing the saved alias on load',async()=>{
+ it.each([['claude','Opus'],['claude','Sonnet'],['claude-cage','Opus'],['claude-cage','Sonnet']])('lets %s pin %s 5.6 and preserves the original alias on load',async (tool,family)=>{
   const {messages,element,deliver,change,state}=await setup();element('tab-team').click();
   const saved=state();
   Object.assign(saved.paths,{'claude-cage':'C:/fixture/cage.exe'});
-  Object.assign(saved.config.settings,{planReviewer2:{tool:'claude-cage',model:'opus',effort:'medium',instructions:''}});
+  Object.assign(saved.config.settings,{planReviewer2:{tool,model:'opus',effort:'medium',instructions:''}});
   deliver(saved);
-  const probe=messages.find(x=>x.type==='team_capabilities'&&x.tool==='claude-cage')!;
-  const model='claude-opus-5-6';
+  const probe=messages.find(x=>x.type==='team_capabilities'&&x.tool===tool)!;
+  const levels=['low','medium','high','xhigh','max'];
   deliver({type:'team_capabilities',requestId:probe.requestId,capabilities:{
-   models:[{id:'opus',efforts:['medium']},{id:model,efforts:['medium']}],cliEfforts:['medium'],detail:'fixture',
+   models:claudeModels(levels),cliEfforts:levels,detail:'fixture',
   }});
   const input=element('team-planReviewer2-model') as HTMLInputElement;
   expect(input.value).toBe('opus');
-  expect(element('team-planReviewer2-models').querySelector(`option[value="${model}"]`)?.textContent).toBe('Claude Opus 5.6');
+  const list=element('team-planReviewer2-models');
+  const model='claude-'+family.toLowerCase()+'-5-6';
+  expect(list.querySelector('option[value="'+model+'"]')?.textContent).toBe('Claude '+family+' 5.6');
+  expect(list.querySelector('option[value="claude-haiku-4-5-20251001"]')?.textContent).toBe('Claude Haiku 4.5');
+  expect(list.querySelector('option[value="claude-fable-5"]')?.textContent).toBe('Claude Fable 5');
+  const efforts=()=>Array.from((element('team-planReviewer2-effort') as HTMLSelectElement).options).map(option=>option.value);
+  change('team-planReviewer2-models','claude-opus-4-6');
+  expect(efforts()).toEqual(['','low','medium','high','max']);
   change('team-planReviewer2-models',model);
   expect(input.value).toBe(model);
+  expect(efforts()).toEqual(['',...levels]);
   element('team-save').click();
-  expect(messages.findLast(x=>x.type==='team_save')).toMatchObject({settings:{planReviewer2:{tool:'claude-cage',model,effort:'medium'}}});
+  expect(messages.findLast(x=>x.type==='team_save')).toMatchObject({settings:{planReviewer2:{tool,model,effort:'medium'}}});
  });
  it('lets the second reviewer choose Cage independently of local Claude',async()=>{
   const {messages,element,deliver,change,state}=await setup();element('tab-team').click();deliver(state());

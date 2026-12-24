@@ -11,7 +11,7 @@ import { diagnostic, preflightRetryDelays } from "./adapters/process";
 import { stopWorkerJob } from "./reconcile";
 import { prepareCageBrief, restoreCageCriteria, restoreCageReferences, validateCageBrief } from "./cageBrief";
 import { coordinatorPlanSchema, coordinatorFinalSchema, coordinatorAcceptanceSchema, coordinatorResultFormats, type RoleBinding, type WorkerRequest } from "./contracts";
-import { resolveCodexCommand } from "./paths";
+import { resolveExtensionCommand } from "./paths";
 
 export interface RunPage {
   /** 单次调用元数据，不回传完整 prompt/历史事件。 */ run: Omit<RunRecord, "events" | "prompt">;
@@ -183,7 +183,7 @@ export class AgentRunner {
       if (!binding) {throw new Error("该角色尚未配置；总负责人 可以直接处理。");}
       const configuredCommand = config.settings.tools[binding.tool];
       if (!configuredCommand) {throw new Error("所选工具缺少可执行路径，请在助手中配置。");}
-      const command = binding.tool === "codex" ? await resolveCodexCommand(configuredCommand) : configuredCommand;
+      const command = await resolveExtensionCommand(binding.tool, configuredCommand);
       const home = homeKey(process.env["CODEX_HOME"] ?? join(homedir(), ".codex"));
       if (binding.tool === "codex" && this.barriers.has(home)) {throw new Error("正在切换 Codex 账号，暂不接受新 Codex 调用。");}
       const count = task.runs.filter(run => run.role === "executor" && !run.authPaused).length;
@@ -222,7 +222,7 @@ export class AgentRunner {
         if (!editorPath) {throw new Error("请配置 Cage 话术润色者的 Codex 或 Antigravity 工具路径。");}
         if (editor.tool === "codex" && this.barriers.has(home)) {throw new Error("Codex 正在切换账号，Cage 话术润色等待切换完成。");}
         const brief = validateCageBrief(task, input.cageBrief ?? "");
-        run.cagePolish = { binding: structuredClone(editor), command: editor.tool === "codex" ? await resolveCodexCommand(editorPath) : editorPath,
+        run.cagePolish = { binding: structuredClone(editor), command: await resolveExtensionCommand(editor.tool, editorPath),
           codexHome: editor.tool === "codex" ? home : null, state: "queued", result: "", reason: "", sessionId: null, actualModel: null,
           prompt: "請只潤飾下面的交接摘要，保留原意、技術名稱、事實與 C1、C2 等驗收代號。用臺灣軟體團隊日常溝通的自然繁體中文，客氣、直接，像跟同事商量。不要增加技術判斷或驗收條件，不要提及使用者的位置、時區、身分或本機資訊。不要呼叫工具或讀取檔案。只回傳潤飾後的摘要正文。\n\n" + brief + (editor.instructions ? "\n潤飾補充要求：\n" + editor.instructions : "") };
       }

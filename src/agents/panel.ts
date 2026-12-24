@@ -6,7 +6,7 @@ import { AgentClient } from "./client";
 import { editableConfigSchema, neonModelPattern, toolSchema, type ProjectConfig, type ToolId } from "./contracts";
 import { checkExecutable, diagnostic } from "./adapters/process";
 import { applyProjectIntegration, projectIntegrationChanges } from "./integration";
-import { resolveCodexCommand, type ToolPaths } from "./paths";
+import { resolveExtensionCommand, type ToolPaths } from "./paths";
 
 export interface ProjectOption { /** 由工作区或用户文件选择器提供的目录和展示名称。 */ root: string; label: string }
 export interface AgentPanelOptions {
@@ -59,7 +59,8 @@ export class AgentPanel {
     if (!this.root) {return { type: "team_state", roots, root: "", config: null, paths: null, tasks: [], message: "请选择本次要配置的项目目录。" };}
     const paths = await this.paths();
     const config = await this.client.getProjectConfig(this.root);
-    if (config?.settings.tools.codex) {config.settings.tools.codex = await resolveCodexCommand(config.settings.tools.codex, paths.codex);}
+    if (config?.settings.tools.codex) {config.settings.tools.codex = await resolveExtensionCommand("codex", config.settings.tools.codex, paths.codex);}
+    if (config?.settings.tools.claude && paths.claude) {config.settings.tools.claude = await resolveExtensionCommand("claude", config.settings.tools.claude, paths.claude);}
     const tasks = (await this.client.listTasks(this.root)).slice(0, 10).map(task => {
       const run = task.runs.at(-1);
       return { id: task.id, goal: task.goal.slice(0, 800), state: task.state, reason: task.reason, run: run ? { id:run.id, role: run.role, ...(run.coordinatorStage ? { coordinatorStage: run.coordinatorStage } : {}), ...(run.cagePolish ? { cagePolish: { tool: run.cagePolish.binding.tool, state: run.cagePolish.state } } : {}), tool: run.binding.tool, state: run.state, model: run.binding.model, actualModel: run.actualModel, effort: run.binding.effort, result: (run.reason || run.resultPreview).slice(0, 3000) } : null };
@@ -95,7 +96,8 @@ export class AgentPanel {
     if (type === "team_save") {
       const p = z.object({ type: z.literal("team_save"), root: z.string(), settings: editableConfigSchema, expectedRevision: z.number().int().nonnegative() }).strict().parse(value);
       this.selected(p.root); const paths = await this.paths();
-      if (p.settings.tools.codex) {p.settings.tools.codex = await resolveCodexCommand(p.settings.tools.codex, paths.codex);}
+      if (p.settings.tools.codex) {p.settings.tools.codex = await resolveExtensionCommand("codex", p.settings.tools.codex, paths.codex);}
+      if (p.settings.tools.claude && paths.claude) {p.settings.tools.claude = await resolveExtensionCommand("claude", p.settings.tools.claude, paths.claude);}
       for (const binding of [p.settings.coordinator, p.settings.cageEditor, p.settings.planReviewer, p.settings.planReviewer2, p.settings.executor, p.settings.scriptExecutor, p.settings.reviewer, p.settings.reviewer2]) {if (binding) { const path = p.settings.tools[binding.tool]; if (!path) {throw new Error(`请先选择 ${binding.tool} 原生工具路径。`);} await checkExecutable(path); }}
       await withLock(this.client.directory, `agent-integrate-${p.root}`, async () => {
         const current = await this.client.getProjectConfig(p.root);

@@ -84,6 +84,17 @@ describe('official structured worker interfaces',()=>{
     r.run.binding.model = "grok-4.5";
     await expect(a.start(r, () => {})).rejects.toThrow(/xhigh/);
   });
+  it.each(['claude-sonnet-5-6', 'claude-opus-5-6'])('passes the selected Claude Code version %s to the CLI', async model => {
+    const r = await request('claude', 'reviewer');
+    r.run.binding.model = model;
+    const adapter = new ClaudeAdapter(launch('claude'));
+    const options = await adapter.probe(r.profile);
+    expect(options.models).toContainEqual({id:model, efforts:['low','medium','high']});
+    const handle = await adapter.start(r, () => {});
+    expect((await handle.done).state).toBe('succeeded');
+    const {args} = JSON.parse(await readFile(join(r.task.project.root, 'launch.json'), 'utf8'));
+    expect(args[args.indexOf('--model') + 1]).toBe(model);
+  });
   it("reports the levels advertised by the installed Claude CLI", async () => {
     const r = await request("claude");
     expect(await new ClaudeAdapter(launch("claude")).probe(r.profile).then(x => x.cliEfforts)).toEqual(["low", "medium", "high"]);

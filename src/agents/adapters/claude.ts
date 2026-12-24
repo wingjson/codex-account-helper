@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { record } from "../../models";
+import { claudeModels } from "./claudeModels";
 import type { Capabilities, ToolProfile, WorkerAdapter, WorkerEvent, WorkerHandle, WorkerRequest } from "../contracts";
 import { checkExecutable, diagnostic, event, field, jsonWorker, launch, metadata, type Launcher } from "./process";
 
@@ -21,7 +22,7 @@ export class ClaudeAdapter implements WorkerAdapter {
     const help = await metadata(profile.command, ["--help"], process.cwd(), this.launcher);
     const effortFlag = help.match(/^[ \t]*--effort\s+<[^>]+>[^\r\n]*(?:\r?\n[ \t]+(?!-)[^\r\n]*)*/m)?.[0] ?? "";
     const cliEfforts = ["low", "medium", "high", "xhigh", "max"].filter(level => new RegExp("\\b" + level + "\\b").test(effortFlag));
-    const models = ["haiku", "sonnet", "opus", "fable"].map(id => ({ id, efforts: [] }));
+    const models = claudeModels(cliEfforts);
     const host = field(env, "ANTHROPIC_BASE_URL");
     const provider = host ? new URL(host).hostname : "Claude Code";
     return { tool: "claude", command: profile.command, available: true, models, cliEfforts, reviewSupported: true,

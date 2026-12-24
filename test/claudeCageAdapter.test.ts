@@ -49,11 +49,11 @@ it.each(['', 'additional-account'])('refreshes the managed account and sends onc
   expect(operations.some(call => call.args.includes('projects.create'))).toBe(false);
 });
 
-it('offers Opus 5.6 alongside opus and forwards the chosen version and effort unchanged', async () => {
+it.each(['claude-opus-5-6', 'claude-sonnet-5-6'])('offers %s alongside aliases and forwards the chosen version and effort unchanged', async model => {
   const { request, adapter, calls } = await setup();
-  const model = 'claude-opus-5-6';
   const options = await adapter.probe(request.profile);
-  expect(options.models.map(entry => entry.id)).toEqual(expect.arrayContaining(['haiku', 'sonnet', 'opus', model]));
+  expect(options.models.map(entry => entry.id)).toEqual(expect.arrayContaining(['haiku', 'sonnet', 'opus', 'fable', model]));
+  expect(options.models.find(entry => entry.id === model)?.efforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
   request.run.role = 'planReviewer2';
   request.run.binding.model = model;
   request.run.binding.effort = 'medium';

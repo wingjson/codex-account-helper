@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { matchesCageExit } from "./cageExit";
+import { claudeModelIds, claudeModels } from "./claudeModels";
 import { z } from "zod";
 import { record } from "../../models";
 import { CAGE_TAIWAN_WRITING, hasChinese, simplifiedCageText, traditionalCageText } from "../cageBrief";
@@ -11,7 +12,6 @@ import { cageAccount, cageAccountAllowance, cageStreamReachedReserve, type CageA
 import type { Capabilities, ToolProfile, WorkerAdapter, WorkerEvent, WorkerHandle, WorkerRequest, WorkerResult } from "../contracts";
 import { checkExecutable, diagnostic, event, field, jsonWorker, launch, metadata, preflightRetryDelays, stopProcess, type Launcher } from "./process";
 
-const models = ["haiku", "sonnet", "opus", "claude-opus-5-6"];
 const efforts = ["low", "medium", "high", "xhigh", "max"];
 const startMarker = "CAGE_CLAUDE_JSONL_V1";
 // Cage's guest helper already validates the official get_usage control response (zero model turns).
@@ -157,8 +157,8 @@ export class ClaudeCageAdapter implements WorkerAdapter {
     const online = await this.isOnline(profile);
     return {
       tool: "claude-cage", command: profile.command, available: online, reviewSupported: true,
-      models: models.map(id => ({ id, efforts })), cliEfforts: efforts,
-      detail: online ? "只傳繁體中文審查摘要。五小時或週額度剩 20% 即停止。" : "尚未確認原本的台灣出口，Cage 審查暫停。",
+      models: claudeModels(efforts), cliEfforts: efforts,
+      detail: online ? "只傳繁體中文審查摘要。可用模型依帳號權限而定。五小時或週額度剩 20% 即停止。" : "尚未確認原本的台灣出口，Cage 審查暫停。",
     };
   }
 
@@ -226,7 +226,7 @@ export class ClaudeCageAdapter implements WorkerAdapter {
     const { run } = request;
     const { model, effort } = run.binding;
     if (run.role === "executor" || request.resumeSession || !hasChinese(run.prompt) || run.prompt !== traditionalCageText(run.prompt)) { throw new Error("Claude Cage 僅接受一次性的繁體中文文字審查。"); }
-    if (model && !models.includes(model)) { throw new Error("Claude Cage 請使用預設模型或從清單選擇：" + models.join("、") + "。"); }
+    if (model && !claudeModelIds.includes(model)) { throw new Error("Claude Cage 請使用預設模型或從清單選擇：" + claudeModelIds.join("、") + "。"); }
     if (effort && !efforts.includes(effort)) { throw new Error("Claude Cage 不支援這個思考強度。"); }
     return this.sendOnce(request, emit, false);
   }

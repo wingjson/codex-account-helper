@@ -39,7 +39,7 @@
       selected = models.find(entry => entry.efforts.some(level => model === entry.id + "-" + level));
       if (selected) suffixEffort = model.slice(selected.id.length + 1);
     }
-    return { tool, model, cap, models, legacyNeon, selected, suffixEffort, levels: cap?.cliEfforts ?? selected?.efforts };
+    return { tool, model, cap, models, legacyNeon, selected, suffixEffort, levels: selected?.efforts ?? cap?.cliEfforts };
   }
   function applyCapabilities(role, modelChanged = false) {
     const { tool, model, cap, models, legacyNeon, selected, suffixEffort, levels } = roleCapabilities(role);
@@ -49,7 +49,15 @@
     options.replaceChildren();
     const browse = element("option", "", "选择模型…"); browse.value = ""; options.append(browse);
     for (const entry of models) {
-      const label = tool === "claude-cage" ? entry.id.replace(/^claude-opus-(\d+)-(\d+)$/, "Claude Opus $1.$2") : entry.id;
+      let label = entry.id;
+      if (tool === "claude-cage" || tool === "claude") {
+        const match = /^claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d+))?(?:-\d{8})?$/.exec(entry.id);
+        if (match) {
+          const [, family, major, minor] = match;
+          label = "Claude " + family[0].toUpperCase() + family.slice(1) + " " + major + (minor ? "." + minor : "");
+          if (family === "mythos") label += "（需单独授权）";
+        }
+      }
       const option = element("option", "", label); option.value = entry.id; options.append(option);
     }
     options.value = "";
