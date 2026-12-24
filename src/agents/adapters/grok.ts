@@ -4,7 +4,7 @@ import { client, methods, ndJsonStream, type ClientConnection, type NewSessionRe
 import { record } from "../../models";
 import { localTimeContext } from "../localTimeContext";
 import type { Capabilities, ToolProfile, WorkerAdapter, WorkerEvent, WorkerHandle, WorkerRequest, WorkerResult } from "../contracts";
-import { matchesScriptCommand, checkExecutable, diagnostic, event, field, launch, stopProcess, type Launcher } from "./process";
+import { abortSetup, matchesScriptCommand, checkExecutable, diagnostic, event, field, launch, stopProcess, type Launcher } from "./process";
 
 type Options = NonNullable<NewSessionResponse["configOptions"]>;
 type Category = "model" | "thought_level";
@@ -87,12 +87,13 @@ export class GrokAdapter implements WorkerAdapter {
       if (cached) {await connection.agent.request(methods.agent.authenticate, { methodId: cached.id, _meta: { headless: true } });}
       if (startupError) {throw startupError;}
       return { child, connection, loadSession: init.agentCapabilities?.loadSession === true };
-    } catch (error) { connection.close(); await stopProcess(child); throw error; }
+    } catch (error) { connection.close(); return abortSetup(child, error); }
     finally { clearTimeout(timer); }
   }
 
   /** 新建或精确加载会话并运行；输入快照与回调；返回可取消句柄；能力不足/启动错误抛出，运行失败成为结果。 */
   async start(request: WorkerRequest, emit: (event: WorkerEvent) => void): Promise<WorkerHandle> {
+    request.onPhase?.("preparing");
     let text = "", denied = false, cancelled = false;
     const opened = await this.open(request.profile, request.task.project.root, p => {
       const kind = p.toolCall.kind;
@@ -130,7 +131,10 @@ export class GrokAdapter implements WorkerAdapter {
       }
       const model = field(option(options, "model"), "currentValue");
       if (typeof model === "string") {event(emit, "model", model);}
+      if (!child.pid) {throw new Error("Grok 执行进程未启动。");}
+      if (request.isStopped?.()) {throw new Error("任务已停止，未提交给 Grok。");}
       clearTimeout(setupTimer);
+      request.onPhase?.("submitting");
       const prompt = connection.agent.request(methods.agent.session.prompt, { sessionId, prompt: [{ type: "text", text: localTimeContext() }, { type: "text", text: request.run.prompt }] });
       const done: Promise<WorkerResult> = prompt.then((result): WorkerResult => {
         if (result._meta) {event(emit, "usage", JSON.stringify(result._meta));}
@@ -139,9 +143,8 @@ export class GrokAdapter implements WorkerAdapter {
         connection.close();
         return await stopProcess(child) ? result : { state: "unknown" as const, text, reason: "无法核实 Grok 进程已停止，禁止重复执行。" };
       });
-      if (!child.pid) {throw new Error("Grok 执行进程未启动。");}
       return { pid: child.pid, done, async cancel(): Promise<boolean> { cancelled = true; await connection.agent.notify(methods.agent.session.cancel, { sessionId }).catch(() => undefined); return stopProcess(child); } };
-    } catch (error) { connection.close(); await stopProcess(child); throw error; }
+    } catch (error) { connection.close(); return abortSetup(child, error); }
     finally { clearTimeout(setupTimer); }
   }
 }

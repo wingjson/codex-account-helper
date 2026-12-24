@@ -58,6 +58,65 @@ function executionInput(taskId: string, stepKey = 'execute') { return { taskId, 
 afterEach(async () => { vi.restoreAllMocks(); for (const root of roots.splice(0)) { await rm(root, { recursive: true, force: true }); } });
 
 describe('parent-finalized plan review', () => {
+  it('resumes the original review at medium without undoing the new high setting', async () => {
+    const original = { ...binding, effort: 'medium', instructions: 'Check the original scope.' };
+    const { runner, input, store, root, config, requests } = await setup({
+      planReview: true, planReviewer: original, noSession: true,
+      results: [{ state: 'failed', text: '', reason: 'connection interrupted' }],
+    });
+    const task = await runner.createTask(input);
+    const first = await runner.runRole(reviewInput(task.id));
+    await finished(runner, task.id, first.id);
+    const changed = { ...original, effort: 'high', model: 'next-model', instructions: 'New instruction.' };
+    const saved = await store.saveProjectConfig(root, { ...config.settings, planReviewer: changed }, config.revision);
+    const retry = { ...reviewInput(task.id, 'retry'), resumeRunId: first.id, expectedRevision: saved.revision };
+    await expect(runner.runRole({ ...retry, expectedRevision: 1 })).rejects.toThrow('配置已变化');
+    await expect(runner.runRole({ ...retry, prompt: 'different draft' })).rejects.toThrow('相同');
+    const second = await runner.runRole(retry);
+    expect((await finished(runner, task.id, second.id)).state).toBe('succeeded');
+    expect(requests[1].run).toMatchObject({ binding: original, prompt: requests[0].run.prompt, configRevision: saved.revision });
+    await runner.cancelTask(task.id);
+    const next = await runner.createTask(input);
+    const fresh = await runner.runRole({ ...reviewInput(next.id), expectedRevision: saved.revision });
+    await finished(runner, next.id, fresh.id);
+    expect(fresh.binding).toEqual(changed);
+  });
+  it('keeps current tool permissions when restarting an interrupted review', async () => {
+    const { runner, input, store, root, config, requests } = await setup({
+      planReview: true, planReviewer: binding, results: [{ state: 'failed', text: '', reason: 'offline' }],
+    });
+    const task = await runner.createTask(input);
+    const first = await runner.runRole(reviewInput(task.id));
+    await finished(runner, task.id, first.id);
+    const retry = { ...reviewInput(task.id, 'retry'), resumeRunId: first.id };
+    const removed = await store.saveProjectConfig(root, { ...config.settings, planReviewer: null, planReviewer2: binding }, config.revision);
+    await expect(runner.runRole({ ...retry, expectedRevision: removed.revision })).rejects.toThrow('尚未配置');
+    const switched = await store.saveProjectConfig(root, { ...config.settings, planReviewer: { ...binding, tool: 'grok' } }, removed.revision);
+    await expect(runner.runRole({ ...retry, expectedRevision: switched.revision })).rejects.toThrow('跨工具');
+    const noPath = await store.saveProjectConfig(root, { ...config.settings, tools: { ...config.settings.tools, codex: null } }, switched.revision);
+    await expect(runner.runRole({ ...retry, expectedRevision: noPath.revision })).rejects.toThrow('路径');
+    expect(requests).toHaveLength(1);
+  });
+  it('revalidates and polishes the original Cage brief without resuming the editor or Cage session', async () => {
+    const cage = { ...binding, tool: 'claude-cage' as const, model: 'opus', effort: 'medium' };
+    const { runner, input, store, root, config, requests } = await setup({
+      planReview: true, planReviewer: cage, results: [{ state: 'failed', text: '', reason: 'offline' }],
+    });
+    const task = await runner.createTask(input);
+    const step = { ...reviewInput(task.id), cageBrief: '這次想請你幫忙確認草稿有沒有涵蓋錯誤情況。' };
+    const first = await runner.runRole(step);
+    await finished(runner, task.id, first.id);
+    const saved = await store.saveProjectConfig(root, { ...config.settings, planReviewer: { ...cage, effort: 'high' }, cageEditor: { ...binding, effort: 'high' } }, config.revision);
+    const retry = { ...step, stepKey: 'retry', resumeRunId: first.id, expectedRevision: saved.revision };
+    await expect(runner.runRole({ ...retry, cageBrief: '請改看另一份草稿。' })).rejects.toThrow('相同');
+    const second = await runner.runRole(retry);
+    expect((await finished(runner, task.id, second.id)).state).toBe('succeeded');
+    expect(requests.map(r => r.run.role)).toEqual(['cageEditor', 'planReviewer', 'cageEditor', 'planReviewer']);
+    expect(requests[2].run.binding).toEqual(requests[0].run.binding);
+    expect(requests[3].run.binding).toEqual(cage);
+    expect(requests[3].run.prompt).not.toContain(step.prompt);
+    expect(requests.every(r => r.resumeSession === null)).toBe(true);
+  });
   it('requires both independent planning reviews and considers the first reviewer’s blockers at finalization', async () => {
     const { runner, input, requests, store } = await setup({
       planReview: true, planReviewer: binding,

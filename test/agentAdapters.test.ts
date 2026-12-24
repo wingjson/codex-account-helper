@@ -16,6 +16,18 @@ async function request(tool:'claude'|'codex'|'grok',role:'executor'|'reviewer'='
 }
 afterEach(async()=>{for(const root of roots.splice(0))await rm(root,{recursive:true,force:true});});
 describe('official structured worker interfaces',()=>{
+  it('keeps Codex reconnect notices as progress and accepts the final completed reply',async()=>{
+    const r=await request('codex','reviewer','RECONNECT REVIEW_JSON');
+    const events:WorkerEvent[]=[];
+    const h=await new CodexAdapter(launch('codex')).start(r,e=>events.push(e));
+    expect(await h.done).toEqual({state:'succeeded',text:'{"findings":[]}',reason:''});
+    expect(events).toContainEqual(expect.objectContaining({kind:'error',text:'Reconnecting... 1/5'}));
+  });
+  it.each([['FAIL_AUTH','needs_input'],['HARD_ERROR','needs_input'],['NO_RESULT','unknown'],['EMPTY_REPLY','unknown'],['BAD_EXIT','failed']])('does not promote Codex reconnect with %s to success',async(flag,state)=>{
+    const r=await request('codex','executor','RECONNECT '+flag);
+    const h=await new CodexAdapter(launch('codex')).start(r,()=>{});
+    expect((await h.done).state).toBe(state);
+  });
   it.each(['claude','codex'] as const)('limits the %s planning role to its existing read-only native controls',async tool=>{
     const r=await request(tool);r.run.role='planReviewer';
     const adapter=tool==='claude'?new ClaudeAdapter(launch(tool)):new CodexAdapter(launch(tool));

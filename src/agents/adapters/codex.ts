@@ -29,6 +29,7 @@ export class CodexAdapter implements WorkerAdapter {
 
   /** 创建或精确续接 Codex worker；输入调用/事件回调；返回进程句柄；能力和启动错误传播。 */
   async start(request: WorkerRequest, emit: (event: WorkerEvent) => void): Promise<WorkerHandle> {
+    request.onPhase?.("preparing");
     await checkExecutable(request.profile.command);
     if (request.run.binding.effort && !["low", "medium", "high", "xhigh", "max", "ultra"].includes(request.run.binding.effort)) {throw new Error("Codex 不支持这个思考等级。");}
     // 只取 MCP 名称；不展示或保存其中的环境/认证值。委派线程不能再次调度或通过 MCP 绕过审查权限。
@@ -47,13 +48,30 @@ export class CodexAdapter implements WorkerAdapter {
     if (request.run.binding.effort) {args.push("-c", `model_reasoning_effort=${JSON.stringify(request.run.binding.effort)}`);}
     if (request.resumeSession) {args.push("resume", request.resumeSession);}
     args.push("-");
+    let reconnecting = false;
     return jsonWorker(request, args, (value, state) => {
       const row = record(value), type = field(row, "type");
       if (type === "thread.started") { const id = field(row, "thread_id"); if (id) {event(emit, "session", id);} }
       const item = record(row?.["item"]);
       if (type === "item.completed" && field(item, "type") === "agent_message") { const text = field(item, "text") ?? ""; state.text = text; event(emit, "text", text); }
-      if (type === "turn.failed" || type === "error") { const reason = diagnostic(field(row?.["error"], "message") ?? field(row, "message") ?? "Codex 调用失败。"); state.terminal = { state: /401|403|auth|permission|denied/i.test(reason) ? "needs_input" : "failed", text: state.text, reason }; }
-      if (type === "turn.completed") { event(emit, "usage", JSON.stringify(row?.["usage"] ?? {})); state.terminal ??= { state: "succeeded", text: state.text, reason: "" }; }
+      if (type === "turn.failed" || type === "error") {
+        const reason = diagnostic(field(row?.["error"], "message") ?? field(row, "message") ?? "Codex 调用失败。");
+        // CLI 在同一轮里自行重连。只记录进度，继续等最终结果，不另发任务。
+        if (type === "error" && /^Reconnecting(?:\.\.\.|…)\s*(?:\d+\s*\/\s*\d+\b|$)/i.test(reason.trimStart())) {
+          reconnecting = true;
+          event(emit, "error", reason);
+          return;
+        }
+        if (state.terminal?.state !== "unknown") {
+          state.terminal = { state: /401|403|auth|permission|denied/i.test(reason) ? "needs_input" : "failed", text: state.text, reason };
+        }
+      }
+      if (type === "turn.completed") {
+        event(emit, "usage", JSON.stringify(row?.["usage"] ?? {}));
+        state.terminal ??= reconnecting && !state.text.trim()
+          ? { state: "unknown", text: "", reason: "Codex 重连后未返回有效结果，请核实原运行。" }
+          : { state: "succeeded", text: state.text, reason: "" };
+      }
     }, this.launcher);
   }
 }

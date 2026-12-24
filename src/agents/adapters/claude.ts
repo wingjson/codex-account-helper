@@ -31,6 +31,7 @@ export class ClaudeAdapter implements WorkerAdapter {
 
   /** 运行或续接指定会话；输入任务快照和事件回调；返回句柄；参数/启动错误传播，认证错误进入 needs_input。 */
   async start(request: WorkerRequest, emit: (event: WorkerEvent) => void): Promise<WorkerHandle> {
+    request.onPhase?.("preparing");
     const { binding, role } = request.run;
     if (binding.effort && !["low", "medium", "high", "xhigh", "max"].includes(binding.effort)) {throw new Error("Claude Code 不支持这个思考等级。");}
     const tools = role === "executor" ? "Read,Grep,Glob,Edit,Write,Bash,PowerShell" : role === "scriptExecutor" ? "Read,Grep,Glob,Bash,PowerShell" : "Read,Grep,Glob";

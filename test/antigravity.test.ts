@@ -46,8 +46,11 @@ describe('Antigravity integration', () => {
     const { AntigravityAdapter } = await import('../src/agents/adapters/antigravity');
     const root = (await request()).task.project.root;
     const pids: number[] = [];
+    const efforts: string[] = [];
+    let online = false;
     const worker = new AntigravityAdapter((command, args, options) => {
-      const retry = pids.length && mode === 'recovered';
+      const retry = online || (pids.length && mode === 'recovered');
+      efforts.push(args[args.indexOf('--effort') + 1]);
       const child = launcher(command, retry ? [...args, '--reconnected'] : args, options);
       pids.push(child.pid!);
       return child;
@@ -79,6 +82,19 @@ describe('Antigravity integration', () => {
     } else if (mode === 'offline') {
       expect(page.run.state).toBe('failed');
       expect(page.run.reason).toMatch(/上限.*EOF/);
+      // 网络恢复时项目已改为 high。原评审仍发 medium，不回写项目，也不重复派发。
+      online = true;
+      const saved = await store.saveProjectConfig(root, { ...settings, planReviewer: { ...settings.planReviewer, effort: 'high' } }, config.revision);
+      const retry = { ...input, stepKey: 'resume', expectedRevision: saved.revision, resumeRunId: run.id };
+      const resumed = await runner.runRole(retry);
+      let result = await runner.getRun(task.id, resumed.id);
+      while (['queued', 'running'].includes(result.run.state)) {
+        result = await runner.getRun(task.id, resumed.id, result.cursor, 300);
+      }
+      expect(result.run.state).toBe('succeeded');
+      expect((await runner.runRole(retry)).id).toBe(resumed.id);
+      expect(efforts).toEqual(['medium', 'medium', 'medium', 'medium']);
+      expect((await store.getProjectConfig(root))?.settings.planReviewer?.effort).toBe('high');
     } else {
       expect(page.run.state).toBe('cancelled');
     }

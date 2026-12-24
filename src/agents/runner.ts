@@ -7,7 +7,7 @@ import { z } from "zod";
 import { AgentStore, resolveProject } from "./store";
 import { artifactId, captureSnapshot } from "./artifacts";
 import { evidenceSchema, finalizePlanInputSchema, reviewSchema, runInputSchema, runSchema, taskInputSchema, summarizeTask, type FinalizePlanInput, type EditableConfig, type PlanningRole, type TaskSummary, type RunInput, type RunRecord, type TaskInput, type TaskRecord, type ToolId, type ToolProfile, type WorkerAdapter, type WorkerEvent, type WorkerHandle, type WorkerResult } from "./contracts";
-import { diagnostic, preflightRetryDelays } from "./adapters/process";
+import { diagnostic, preflightRetryDelays, UnconfirmedStopError } from "./adapters/process";
 import { stopWorkerJob } from "./reconcile";
 import { prepareCageBrief, restoreCageCriteria, restoreCageReferences, validateCageBrief } from "./cageBrief";
 import { coordinatorPlanSchema, coordinatorFinalSchema, coordinatorAcceptanceSchema, coordinatorResultFormats, type RoleBinding, type WorkerRequest } from "./contracts";
@@ -156,11 +156,13 @@ export class AgentRunner {
       if (task.coordinatorRequired && role !== "coordinator" && !task.runs.some(run => run.role === "coordinator" && run.coordinatorStage === "plan" && run.state === "succeeded")) {throw new Error("请先完成所选总负责人的方案，再进行互审或执行。");}
       const planning = role === "planReviewer" || role === "planReviewer2";
       const lastReview = [...task.runs].reverse().find(run => run.role === role && (planning || run.afterRunId === (input.afterRunId ?? null)));
-      const retry = lastReview && !lastReview.authPaused && interruptedReview(lastReview) ? lastReview : undefined;
+      const retry = lastReview && interruptedReview(lastReview) ? lastReview : undefined;
+      // 切号暂停的代码审查可向原会话补充续接指令。重启草案或重发摘要必须逐项相同。
+      const continueSession = retry?.authPaused && !planning && retry.sessionId && !retry.cagePolish;
       if (retry) {
         const original = runInputSchema.parse({ ...input, stepKey: retry.stepKey, expectedRevision: retry.configRevision, resumeRunId: retry.resumeRunId ?? undefined });
-        if (input.resumeRunId !== retry.id || createHash("sha256").update(JSON.stringify(original)).digest("hex") !== retry.requestHash) {
-          throw new Error("无结论的中断评审请使用原运行 ID、新 stepKey 和相同评审内容重试。");
+        if (input.resumeRunId !== retry.id || (!continueSession && createHash("sha256").update(JSON.stringify(original)).digest("hex") !== retry.requestHash)) {
+          throw new Error("无结论的中断评审请使用原运行 ID、新 stepKey 和相同评审内容续接。");
         }
       }
       if (planning) {
@@ -178,20 +180,23 @@ export class AgentRunner {
       }
       const config = await this.store.getProjectConfig(task.project.root);
       if (!config?.settings.enabled || config.revision !== input.expectedRevision) {throw new Error("项目未启用或配置已变化，请重新读取配置。");}
-      const binding = role === "planReviewer" && planningRoles(task).length === 1
+      const current = role === "planReviewer" && planningRoles(task).length === 1 && !config.settings.planReviewer2
         ? config.settings.planReviewer ?? config.settings.reviewer ?? config.settings.reviewer2 : config.settings[role];
-      if (!binding) {throw new Error("该角色尚未配置；总负责人 可以直接处理。");}
+      if (!current) {throw new Error("该角色尚未配置；总负责人 可以直接处理。");}
+      // 只读评审沿用原模型、强度和指令。工具授权、路径和切号屏障始终按当前配置校验。
+      const binding = retry?.binding ?? current;
+      if (binding.tool !== current.tool) {throw new Error("该评审角色已改用其他工具，不能跨工具续接原评审。");}
       const configuredCommand = config.settings.tools[binding.tool];
       if (!configuredCommand) {throw new Error("所选工具缺少可执行路径，请在助手中配置。");}
       const command = await resolveExtensionCommand(binding.tool, configuredCommand);
       const home = homeKey(process.env["CODEX_HOME"] ?? join(homedir(), ".codex"));
       if (binding.tool === "codex" && this.barriers.has(home)) {throw new Error("正在切换 Codex 账号，暂不接受新 Codex 调用。");}
-      const count = task.runs.filter(run => run.role === "executor" && !run.authPaused).length;
+      const count = task.runs.filter(run => run.role === "executor" && !run.authPaused && !run.executionNotStarted).length;
       if ((input.role === "executor" || input.role === "scriptExecutor") && task.planReview) {
         const latest = latestPlanningRuns(task).at(-1);
         if (latest?.state !== "succeeded" || task.planApproval?.reviewRunId !== latest.id) {throw new Error("最新规划互审尚未成功完成并由总负责人 定稿，不能启动执行。");}
       }
-      if (input.role === "executor" && count >= task.limits.reworks + 1) {throw new Error("已达到本任务返工上限，请汇报现状，不能继续自动尝试。");}
+      if (input.role === "executor" && count >= task.limits.reworks + 1) {throw new Error(`已达到本任务返工上限（已计入 ${count} 次，含首次执行），请汇报现状，不能继续自动尝试。`);}
       const elapsed = task.runs.reduce((sum, run) => sum + Math.max(0, (run.endedAt ?? this.clock()) - run.startedAt), 0);
       if (task.limits.taskMinutes > 0 && elapsed >= task.limits.taskMinutes * 60000) {throw new Error("已达到任务累计时间上限。");}
       if (input.role === "reviewer" || input.role === "reviewer2" || input.coordinatorStage === "accept") {
@@ -205,19 +210,20 @@ export class AgentRunner {
         const resume = task.runs.find(run => run.id === input.resumeRunId);
         if (resume?.binding.tool !== binding.tool || resume.binding.model !== binding.model || resume.role !== input.role) {throw new Error("续接必须使用同一任务、角色、工具、模型的明确会话 ID。");}
         if (retry) {
-          if (resume.binding.effort !== binding.effort || resume.binding.instructions !== binding.instructions) {throw new Error("重试须使用原评审配置。");}
           resumeSession = binding.tool === "claude-cage" ? null : resume.sessionId;
         } else if (resume.sessionId) {resumeSession = resume.sessionId;}
-        else if (!planning || !resume.authPaused || resume.binding.effort !== binding.effort || this.prompt(task, input, binding.instructions, Boolean(config.settings.scriptExecutor)) !== resume.prompt) {throw new Error("没有可恢复会话；仅允许按原运行 ID、模型和原草案重启已核实暂停的只读规划互审。");}
-        // 切号可能发生在 session 通知前；宿主已核实停止的只读原草案可重启，写入角色仍必须有会话 ID。
+        else {throw new Error("没有可恢复会话；仅允许重启已核实中断且无结论的原只读评审。");}
       }
-      const prompt = binding.tool === "claude-cage" ? prepareCageBrief(task, retry ? { ...input, resumeRunId: undefined } : input) : this.prompt(task, input, binding.instructions, Boolean(config.settings.scriptExecutor));
+      const prompt = binding.tool === "claude-cage" ? prepareCageBrief(task, retry ? { ...input, resumeRunId: undefined } : input)
+        : retry && !continueSession ? retry.prompt : this.prompt(task, input, binding.instructions, Boolean(config.settings.scriptExecutor));
       if (!runSchema.shape.prompt.safeParse(prompt).success) {throw new Error("协作交接提示过长，请缩短本次 prompt；定稿方案会自动带入，无需重复粘贴。");}
       const run: RunRecord = { id: randomUUID(), taskId: task.id, stepKey: input.stepKey, role: input.role, state: "queued", binding: structuredClone(binding), configRevision: config.revision, requestHash: hash, prompt, afterRunId: input.afterRunId ?? null, resumeRunId: input.resumeRunId ?? null, sessionId: null, actualModel: null, pid: null, command, codexHome: binding.tool === "codex" ? home : null, authPaused: false, startedAt: this.clock(), endedAt: null, result: "", reason: "", artifactId: null, snapshot: null, findings: [], events: [] };
       if (input.scriptCommand) {run.scriptCommand = input.scriptCommand;}
       if (input.coordinatorStage) {run.coordinatorStage = input.coordinatorStage;}
       if (binding.tool === "claude-cage") {
-        const editor: RoleBinding = config.settings.cageEditor ?? { tool: "codex", model: null, effort: null, instructions: "" };
+        const currentEditor: RoleBinding = config.settings.cageEditor ?? { tool: "codex", model: null, effort: null, instructions: "" };
+        const editor = retry?.cagePolish?.binding ?? currentEditor;
+        if (editor.tool !== currentEditor.tool) {throw new Error("Cage 话术润色工具已变化，不能跨工具续接原评审。");}
         const editorPath = config.settings.tools[editor.tool];
         if (!editorPath) {throw new Error("请配置 Cage 话术润色者的 Codex 或 Antigravity 工具路径。");}
         if (editor.tool === "codex" && this.barriers.has(home)) {throw new Error("Codex 正在切换账号，Cage 话术润色等待切换完成。");}
@@ -296,6 +302,7 @@ export class AgentRunner {
   /** 启动并跟踪一次工具；输入内部任务/调用/路径/会话/剩余毫秒（null 不限时）；返回完成 Promise；错误转为记录，不自动重发。 */
   private async execute(task: TaskRecord, run: RunRecord, profile: ToolProfile, resumeSession: string | null, milliseconds: number | null): Promise<void> {
     let polishing = false;
+    let preparing = false;
     let bytes = 0;
     const isStopped = (): boolean => this.stops.has(run.id) || run.endedAt !== null;
     const stoppedResult = (text = ""): WorkerResult => {
@@ -325,7 +332,7 @@ export class AgentRunner {
     const invoke = async (request: WorkerRequest, onEvent: (value: WorkerEvent) => void): Promise<WorkerResult> => {
       const adapter = this.adapters[request.run.binding.tool];
       for (let attempt = 0; !isStopped(); attempt++) {
-        const handle = await adapter.start({ ...request, isStopped }, onEvent);
+        const handle = await adapter.start({ ...request, isStopped, onPhase: phase => { preparing = phase === "preparing"; } }, onEvent);
         this.handles.set(run.id, handle); run.pid = handle.pid; run.state = "running";
         await this.exclusive(() => this.persist(task));
         if (isStopped() && !await handle.cancel()) {
@@ -375,7 +382,11 @@ export class AgentRunner {
     } catch (error) {
       if (run.state === "unknown" && run.endedAt !== null) {return;}
       const handle = this.handles.get(run.id);
-      const stopped = !handle || await handle.cancel();
+      const stopped = !(error instanceof UnconfirmedStopError) && (!handle || await handle.cancel());
+      // 没有输出、没有 PID 或错误文字都不能单独证明执行者没动过文件。
+      if (run.role === "executor" && stopped && !handle && preparing && !run.events.some(e => e.kind === "tool")) {
+        run.executionNotStarted = true;
+      }
       if (stopped && this.stops.has(run.id) && run.endedAt === null) {
         await this.finish(task, run, stoppedResult());
         return;
@@ -527,6 +538,7 @@ export class AgentRunner {
         this.stops.set(run.id, "账号切换已停止当前 Codex 调用，等待主会话按明确 ID 续接。");
         const handle = this.handles.get(run.id); if (handle && !(await handle.cancel())) {throw new Error("Codex 子进程尚未停止，暂不切号。");}
         await this.work.get(run.id);
+        if (pending(run)) {throw new Error("无法核实 Codex 执行任务已停止，暂不切号。");}
       }}
       return { id, home };
     } catch (error) { this.barriers.delete(home); throw error; }

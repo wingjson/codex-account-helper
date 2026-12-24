@@ -17,6 +17,9 @@ if(tool==='grok'){
   rl.on('line',line=>{
     const m=JSON.parse(line);const result=x=>output({jsonrpc:'2.0',id:m.id,result:x});
     if(args.includes('--hang-setup')&&m.method==='session/new')return;
+    if((args.includes('--auth-setup')&&m.method==='session/new')||(args.includes('--auth-prompt')&&m.method==='session/prompt')){
+      output({jsonrpc:'2.0',id:m.id,error:{code:-32000,message:'Authentication required'}});return;
+    }
     if(m.method==='initialize')result({protocolVersion:1,agentCapabilities:{loadSession:true},authMethods:[]});
     else if(m.method==='session/new'||m.method==='session/load')result({sessionId:'test-grok-session',configOptions:configOptions(),models:models()});
     else if(m.method==='session/set_config_option'){
@@ -47,6 +50,10 @@ if(tool==='grok'){
       output({type:'result',subtype:'success',is_error:false,result:'CLAUDE_OK',session_id:'test-claude-session',permission_denials:[]});
     }else{
       output({type:'thread.started',thread_id:'test-codex-session'});
+      if(prompt.includes('RECONNECT'))output({type:'error',message:'Reconnecting... 1/5'});
+      if(prompt.includes('HARD_ERROR'))output({type:'error',message:'Reconnecting failed: permission denied'});
+      if(prompt.includes('EMPTY_REPLY')){output({type:'turn.completed',usage:{}});return;}
+      if(prompt.includes('BAD_EXIT'))process.exitCode=1;
       if(prompt.includes('REVIEW_JSON')){output({type:'item.completed',item:{type:'agent_message',text:'I will inspect the implementation.'}});output({type:'item.completed',item:{type:'agent_message',text:'{"findings":[]}'}});output({type:'turn.completed',usage:{input_tokens:10,output_tokens:5}});return;}
       output({type:'item.completed',item:{type:'agent_message',text:'CODEX_OK'}});
       if(prompt.includes('FAIL_AUTH'))output({type:'turn.failed',error:{message:'401 auth failed'}});

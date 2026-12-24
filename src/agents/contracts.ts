@@ -96,6 +96,7 @@ export const runSchema = z.object({
   sessionId: z.string().nullable(), actualModel: z.string().nullable(), pid: z.number().int().nullable(),
   command: z.string(), codexHome: z.string().nullable(),
   authPaused: z.boolean().describe("由账号助手核实停止的认证切换续接，不计作需求返工"),
+  executionNotStarted: z.literal(true).optional().describe("已确认执行者在提交任务前失败，不扣执行次数。旧记录缺此标记时照常计数。"),
   startedAt: z.number(), endedAt: z.number().nullable(), result: z.string(), reason: z.string(),
   artifactId: z.string().nullable(), snapshot: snapshotSchema.nullable(), findings: z.array(findingSchema), events: z.array(eventSchema),
 }).strict();
@@ -158,6 +159,8 @@ export const capabilitiesSchema = z.object({
 }).strict();
 export type Capabilities = z.infer<typeof capabilitiesSchema>;
 export interface WorkerRequest {
+  /** 由适配器明确报告准备和提交边界，未报告时不能断定任务尚未发送。 */
+  onPhase?: (phase: "preparing" | "submitting") => void;
   /** 发送前核对父任务是否已取消或超时，不随任务记录持久化。 */
   isStopped?: () => boolean;
   /** 目标与验收、调用快照、已选择的原生入口。 */ task: TaskRecord; run: RunRecord; profile: ToolProfile;

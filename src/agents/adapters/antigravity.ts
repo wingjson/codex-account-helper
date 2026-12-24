@@ -5,7 +5,7 @@ import { record } from "../../models";
 import { localTimeContext } from "../localTimeContext";
 import { neonModelPattern } from "../contracts";
 import type { Capabilities, ToolProfile, WorkerAdapter, WorkerEvent, WorkerHandle, WorkerRequest, WorkerResult } from "../contracts";
-import { matchesScriptCommand, checkExecutable, diagnostic, event, field, jsonWorker, launch, stopProcess, type Launcher } from "./process";
+import { abortSetup, matchesScriptCommand, checkExecutable, diagnostic, event, field, jsonWorker, launch, stopProcess, type Launcher } from "./process";
 
 type Options = NonNullable<NewSessionResponse["configOptions"]>;
 
@@ -53,7 +53,7 @@ export class AntigravityAdapter implements WorkerAdapter {
     try {
       const init = await connection.agent.request(methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "codex-account-helper", version: "1" } });
       return { child, connection, loadSession: init.agentCapabilities?.loadSession === true };
-    } catch (error) { connection.close(); await stopProcess(child); throw error; }
+    } catch (error) { connection.close(); return abortSetup(child, error); }
     finally { clearTimeout(timer); }
   }
 
@@ -157,6 +157,7 @@ export class AntigravityAdapter implements WorkerAdapter {
   /** 运行或精确加载会话；输入已选角色及事件回调；返回可取消句柄；配置/认证/启动错误抛出，运行断连标记未知且禁止重发。 */
   async start(request: WorkerRequest, emit: (event: WorkerEvent) => void): Promise<WorkerHandle> {
     if (request.run.role !== "executor" && request.run.role !== "scriptExecutor") {return this.review(request, emit);}
+    request.onPhase?.("preparing");
     let text = "", denied = false, cancelled = false, prompting = false;
     const opened = await this.open(request.profile, request.task.project.root, permission => {
       const kind = permission.toolCall.kind;
@@ -192,9 +193,11 @@ export class AntigravityAdapter implements WorkerAdapter {
       const model = option(options, "model")?.currentValue;
       if (typeof model === "string") {event(emit, "model", model);}
       if (!child.pid) {throw new Error("Antigravity 执行进程未启动。");}
+      if (request.isStopped?.()) {throw new Error("任务已停止，未提交给 Antigravity。");}
       clearTimeout(timer);
       // session/load 会重播旧消息；只将本次 prompt 后的回复作为新结果。
       prompting = true;
+      request.onPhase?.("submitting");
       const done = connection.agent.request(methods.agent.session.prompt, { sessionId, prompt: [{ type: "text", text: localTimeContext() }, { type: "text", text: request.run.prompt }] }).then((result): WorkerResult => ({
         state: denied ? "needs_input" : cancelled || result.stopReason === "cancelled" ? "cancelled" : result.stopReason === "end_turn" ? "succeeded" : "failed",
         text, reason: denied ? "Antigravity 请求了本角色不允许的操作，已停止。" : result.stopReason === "end_turn" ? "" : `Antigravity 停止：${result.stopReason}`,
@@ -206,7 +209,7 @@ export class AntigravityAdapter implements WorkerAdapter {
         return await stopProcess(child) ? result : { state: "unknown" as const, text, reason: "无法核实 Antigravity 进程已停止，禁止重复执行。" };
       });
       return { pid: child.pid, done, async cancel(): Promise<boolean> { cancelled = true; await connection.agent.notify(methods.agent.session.cancel, { sessionId }).catch(() => undefined); return stopProcess(child); } };
-    } catch (error) { connection.close(); await stopProcess(child); throw error; }
+    } catch (error) { connection.close(); return abortSetup(child, error); }
     finally { clearTimeout(timer); }
   }
 }

@@ -4,6 +4,9 @@ import { join } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
 import { AgentStore } from '../src/agents/store';
 import { AgentRunner } from '../src/agents/runner';
+import { GrokAdapter } from '../src/agents/adapters/grok';
+import { UnconfirmedStopError } from '../src/agents/adapters/process';
+import { spawn } from 'node:child_process';
 import { captureSnapshot } from '../src/agents/artifacts';
 import type { WorkerAdapter, WorkerResult, Finding } from '../src/agents/contracts';
 const roots:string[]=[];
@@ -30,6 +33,47 @@ async function finished(runner:AgentRunner,taskId:string,runId:string){
 }
 afterEach(async()=>{for(const root of roots.splice(0))await rm(root,{recursive:true,force:true});});
 describe('owned collaboration tasks',()=>{
+ it.each(['unknown','tool','unmarked'])('never exempts an unverified executor failure (%s)',async situation=>{
+   const {store,task}=await setup({reworks:0});
+   const adapter:WorkerAdapter={
+     async probe(){throw new Error('unused');},
+     async start(request,emit){
+       if(situation!=='unmarked')request.onPhase?.('preparing');
+       if(situation==='unknown')throw new UnconfirmedStopError('unverified worker');
+       if(situation==='tool')emit({kind:'tool',text:'edit',time:Date.now()});
+       throw new Error('Authentication required');
+     },
+   };
+   const runner=new AgentRunner(store,{grok:adapter,codex:adapter,claude:adapter,antigravity:adapter,'claude-cage':adapter});
+   await runner.initialize();
+   const step={taskId:task.id,role:'executor' as const,stepKey:'first',prompt:'implement',expectedRevision:1};
+   const run=await runner.runRole(step);
+   const failed=await finished(runner,task.id,run.id);
+   expect(failed.state).toBe(situation==='unknown'?'unknown':'failed');
+   expect(failed.executionNotStarted).toBeUndefined();
+   await expect(runner.runRole({...step,stepKey:'repeat'})).rejects.toThrow(situation==='unknown'?'结果未知':'返工上限');
+ });
+ it.each(['setup','prompt'])('charges Grok authentication failure only after submission (%s)',async stage=>{
+   const {store,task}=await setup({reworks:0});
+   const worker=join(process.cwd(),'test/fixtures/agents/fake-worker.cjs');
+   const adapter=(args:string[])=>new GrokAdapter((_command,_args,opts)=>spawn(process.execPath,[worker,'grok',...args],{...opts,stdio:'pipe'}));
+   const createRunner=(grok:WorkerAdapter)=>new AgentRunner(store,{grok,codex:grok,claude:grok,antigravity:grok,'claude-cage':grok});
+   const first=createRunner(adapter(['--auth-'+stage]));
+   await first.initialize();
+   const step={taskId:task.id,role:'executor' as const,stepKey:'first',prompt:'implement',expectedRevision:1};
+   const run=await first.runRole(step);
+   const failed=await finished(first,task.id,run.id);
+   expect(failed.reason).toContain('Authentication required');
+   expect(failed.executionNotStarted).toBe(stage==='setup'?true:undefined);
+   const restarted=createRunner(adapter([]));
+   await restarted.initialize();
+   expect((await restarted.runRole(step)).id).toBe(run.id);
+   if(stage==='setup'){
+     const real=await restarted.runRole({...step,stepKey:'resubmit'});
+     expect((await finished(restarted,task.id,real.id)).state).toBe('succeeded');
+   }
+   await expect(restarted.runRole({...step,stepKey:'over-limit'})).rejects.toThrow('返工上限');
+ });
  it('uses the separately saved script model and returns its output without replacing the executor', async () => {
    const { runner, task, store, root, config, release } = await setup({hold:true});
    const step = {taskId:task.id, stepKey:'script', role:'scriptExecutor' as const, prompt:'Run the project smoke test', scriptCommand:'npm test', expectedRevision:config.revision};

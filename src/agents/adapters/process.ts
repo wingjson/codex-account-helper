@@ -58,6 +58,15 @@ export async function stopProcess(child: ChildProcessWithoutNullStreams): Promis
   return closed;
 }
 
+/** 没有可交给父任务的句柄且无法核实子进程停止，必须保留未知状态。 */
+export class UnconfirmedStopError extends Error {}
+
+/** 回收启动中失败的 ACP 进程。已确认退出时抛原错误，否则抛 UnconfirmedStopError。 */
+export async function abortSetup(child: ChildProcessWithoutNullStreams, error: unknown): Promise<never> {
+  if (!await stopProcess(child).catch(() => false)) {throw new UnconfirmedStopError("无法核实子进程已停止，禁止重新派发。");}
+  throw error;
+}
+
 /** 读取工具元数据命令；输入原生入口/argv/工作目录；返回 stdout；超时/非零退出时抛不含输出的 Error。 */
 export async function metadata(command: string, args: string[], cwd?: string, launcher: Launcher = launch, env?: NodeJS.ProcessEnv, input?: string): Promise<string> {
   const child = launcher(command, args, { cwd, env, windowsHide: true, detached: true });
@@ -91,7 +100,7 @@ interface JsonWorkerRuntime {
 }
 
 /** 驱动 CLI JSONL；输入调用/argv/解码器/事件回调；返回拥有进程的句柄；启动错误抛出，协议失败成为结果。 */
-export async function jsonWorker(request: Pick<WorkerRequest, "profile" | "isStopped"> & { task: { project: { root: string } }; run: Pick<WorkerRequest["run"], "id" | "prompt"> }, args: string[], decode: (value: unknown, state: JsonProgress) => void, launcher: Launcher, runtime?: JsonWorkerRuntime): Promise<WorkerHandle> {
+export async function jsonWorker(request: Pick<WorkerRequest, "profile" | "isStopped" | "onPhase"> & { task: { project: { root: string } }; run: Pick<WorkerRequest["run"], "id" | "prompt"> }, args: string[], decode: (value: unknown, state: JsonProgress) => void, launcher: Launcher, runtime?: JsonWorkerRuntime): Promise<WorkerHandle> {
   await checkExecutable(request.profile.command);
   if (request.isStopped?.()) {throw new Error("任务已停止，未启动工具。");}
   const child = launcher(request.profile.command, args, {
@@ -140,6 +149,7 @@ export async function jsonWorker(request: Pick<WorkerRequest, "profile" | "isSto
     });
   });
   child.stdin.on("error", () => { /* 进程 close/error 给出最终结果；不重新提交 stdin。 */ });
+  request.onPhase?.("submitting");
   child.stdin.end(request.run.prompt);
   return {
     pid: child.pid, done,
